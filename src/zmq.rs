@@ -228,6 +228,21 @@ impl SimulatedRadio {
         self
     }
 
+    /// The base station's rate, from the length of its first message: OCUDU
+    /// and srsRAN send a millisecond at a time. `None` if the length is not
+    /// that of a rate they use. Takes no samples away.
+    ///
+    /// # Errors
+    /// Fails if the base station does.
+    pub fn sense_rate(&mut self) -> Result<Option<u32>, Error> {
+        if self.inbox.is_empty() {
+            Self::fetch(&mut self.downlink, &mut self.inbox)?;
+        }
+        let hz = self.inbox.len() as u32 * 1_000;
+        let narrow = crate::phy::Waveform::NARROW.sample_rate_hz();
+        Ok((hz % narrow == 0 && (hz / narrow).is_power_of_two()).then_some(hz))
+    }
+
     /// Adds a second base station on the same channel, 12 dB weaker than the
     /// first one until [`move_over`](Self::move_over). It hears the phone
     /// as the first one does. Both have to be at their first sample.

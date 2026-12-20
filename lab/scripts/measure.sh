@@ -28,7 +28,8 @@ wait_for() {
 }
 
 main() {
-  cd "$(dirname "$0")/.."
+  cd "$(dirname "$0")/../.."
+  cargo build --quiet --release -p newmodem-lab --bin air
   local port=${1:?usage: measure.sh SERIAL_PORT TRANSMITTER LISTENER...}
   local transmitter=$2
   shift 2

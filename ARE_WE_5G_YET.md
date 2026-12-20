@@ -141,8 +141,8 @@ The test cell is band n53 at 2489 MHz.
 
 | Feature | Status | Notes |
 |---|---|---|
-| Repeat a recording | Air | `firmware/play.exs` |
-| Compare crystals | Air | `firmware/measure.sh`, with an older firmware; the boards are up to 2 ppm apart |
+| Repeat a recording | Air | `lab/scripts/play.exs` |
+| Compare crystals | Air | `lab/scripts/measure.sh`, with an older firmware; the boards are up to 2 ppm apart |
 | Live OCUDU cell through LibreFronthaul | Air | timed transmit and receive in the FPGA; DIFI to OCUDU, 3 ms ahead |
 | Frequency correction for each radio | Air | the FPGA sets the crystal's tuning voltage; a third board listens to both cells and steers the second, within about 2 us |
 | Second cell | Air | PCI 2, same frequency, 5 ms behind the first |

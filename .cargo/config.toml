@@ -1,2 +1,5 @@
 [alias]
+# The PC program: `cargo newmodem help`.
+newmodem = "run --quiet --release --features zmq --bin newmodem --"
+# Build, flash and watch the firmware: `cargo xtask help`.
 xtask = "run --quiet --package xtask --"

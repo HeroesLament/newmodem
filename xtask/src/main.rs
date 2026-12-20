@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const USAGE: &str = "usage: cargo xtask COMMAND [--port PORT] [--sim FILE]
+const USAGE: &str = "usage: cargo xtask COMMAND [--port PORT] [--sim FILE] [CELL]
   build    builds the firmware, with the SIM card in it if there is one
   flash    builds it and writes it, with its boot loader, to the board
   monitor  shows what the board says (Ctrl-C to stop)
@@ -21,21 +21,32 @@ separated by spaces, key and OPc in hex: --sim FILE, else NEWMODEM_SIM if set
 (the same three, not a file name), else newmodem.sim in the repository, which
 git ignores. Without one the firmware waits for one over USB (newmodem board).
 The port is found by itself when one board is plugged in.
+CELL is where the firmware looks for the cell, and whom it pings once online:
+  --arfcn N --ssb-arfcn N   as the gNB's log gives them (dl_arfcn, dl_ssb_arfcn)
+  --centre-hz HZ --ssb-offset SUBCARRIERS
+  --to ADDRESS              (default 10.45.0.1)
+The default cell is at 2489 MHz, its block 10 subcarriers below the centre.
+--bin banks flashes the probe of the sample engine instead of the phone.
 Flashing uses espflash (cargo install espflash), else esptool.";
 
 /// Where the firmware is built, from the root of the repository.
 const FIRMWARE: &str = "firmware";
-const ELF: &str = "firmware/target/xtensa-esp32s3-none-elf/release/newmodem";
-const IMAGE: &str = "firmware/target/newmodem.bin";
+const RELEASE: &str = "firmware/target/xtensa-esp32s3-none-elf/release";
 const BOOTLOADER: &str = "firmware/esp32s3-bootloader.bin";
 const PARTITIONS: &str = "firmware/partitions.bin";
 
 /// What went wrong, for the person at the keyboard.
 type Result<T> = std::result::Result<T, String>;
 
+#[derive(Default)]
 struct Options {
     port: Option<String>,
     sim: Option<PathBuf>,
+    /// Which program of the firmware crate: `newmodem`, or `banks`, which
+    /// finds out what the sample engine can do.
+    bin: Option<String>,
+    /// Settings built into the firmware, as variables of its build.
+    build: Vec<(&'static str, String)>,
 }
 
 fn main() -> ExitCode {
@@ -74,15 +85,34 @@ fn main() -> ExitCode {
 }
 
 fn parse(args: &[String]) -> Result<Options> {
-    let mut options = Options { port: None, sim: None };
+    let mut options = Options::default();
+    let (mut arfcn, mut ssb_arfcn) = (None, None);
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().cloned().ok_or(format!("{arg} needs a value"));
+        let number = |v: String| v.parse::<u32>().map_err(|_| format!("{arg}: {v} is no channel number"));
         match arg.as_str() {
             "--port" | "-p" => options.port = Some(value()?),
             "--sim" | "-s" => options.sim = Some(PathBuf::from(value()?)),
+            "--bin" => options.bin = Some(value()?),
+            "--arfcn" => arfcn = Some(number(value()?)?),
+            "--ssb-arfcn" => ssb_arfcn = Some(number(value()?)?),
+            "--centre-hz" => options.build.push(("NEWMODEM_CENTRE_HZ", value()?)),
+            "--ssb-offset" => options.build.push(("NEWMODEM_SSB_OFFSET", value()?)),
+            "--to" => options.build.push(("NEWMODEM_PING", value()?)),
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    match (arfcn, ssb_arfcn) {
+        (Some(centre), Some(ssb)) => {
+            let hz = nrwave::phy::arfcn::hz(centre).ok_or("--arfcn: no such channel")?;
+            let offset = nrwave::phy::arfcn::ssb_offset(centre, ssb)
+                .ok_or("--ssb-arfcn: not a whole number of 15 kHz subcarriers from --arfcn")?;
+            options.build.push(("NEWMODEM_CENTRE_HZ", hz.to_string()));
+            options.build.push(("NEWMODEM_SSB_OFFSET", offset.to_string()));
+        }
+        (None, None) => {}
+        _ => return Err("--arfcn and --ssb-arfcn go together".into()),
     }
     Ok(options)
 }
@@ -170,6 +200,19 @@ fn build(options: &Options) -> Result<()> {
     let sim = sim(options)?;
     let mut cargo = for_firmware("cargo");
     cargo.current_dir(root().join(FIRMWARE)).args(["build", "--release"]);
+    // What is not given is the firmware's default, not what an earlier
+    // build was given.
+    for name in ["NEWMODEM_CENTRE_HZ", "NEWMODEM_SSB_OFFSET", "NEWMODEM_PING"] {
+        match options.build.iter().rev().find(|(n, _)| *n == name) {
+            Some((_, value)) => {
+                println!("{name}={value}");
+                cargo.env(name, value);
+            }
+            None => {
+                cargo.env_remove(name);
+            }
+        }
+    }
     match &sim {
         Some(sim) => {
             println!("building the firmware with the SIM card in it");
@@ -187,7 +230,9 @@ fn build(options: &Options) -> Result<()> {
 fn flash(options: &Options) -> Result<String> {
     let port = port(options)?;
     let root = root();
-    let elf = root.join(ELF);
+    let bin = options.bin.as_deref().unwrap_or("newmodem");
+    let elf = root.join(RELEASE).join(bin);
+    let bin_image = format!("firmware/target/{bin}.bin");
     if found("espflash") {
         let mut espflash = Command::new("espflash");
         espflash.current_dir(&root).args(["flash", "--chip", "esp32s3", "--port", &port]);
@@ -199,12 +244,12 @@ fn flash(options: &Options) -> Result<String> {
         let flash = ["--flash-mode", "dio", "--flash-freq", "80m", "--flash-size", "16MB"];
         let mut image = Command::new("esptool");
         image.current_dir(&root).args(["--chip", "esp32s3", "elf2image"]).args(flash);
-        image.arg("--output").arg(IMAGE).arg(&elf);
+        image.arg("--output").arg(&bin_image).arg(&elf);
         status(&mut image, "esptool elf2image")?;
         let mut write = Command::new("esptool");
         write.current_dir(&root).args(["--chip", "esp32s3", "--port", &port, "--after", "watchdog-reset"]);
         write.arg("write-flash").args(flash);
-        write.args(["0", BOOTLOADER, "0x8000", PARTITIONS, "0x10000", IMAGE]);
+        write.args(["0", BOOTLOADER, "0x8000", PARTITIONS, "0x10000", &bin_image]);
         status(&mut write, "esptool write-flash")?;
     } else {
         return Err("neither espflash nor esptool is installed: cargo install espflash".into());
@@ -214,7 +259,8 @@ fn flash(options: &Options) -> Result<String> {
 
 /// Shows what the board says until Ctrl-C.
 fn monitor(port: &str) -> Result<()> {
-    let mut board = File::options().read(true).write(true).open(port).map_err(|e| format!("cannot open {port}: {e}"))?;
+    let mut board =
+        File::options().read(true).write(true).open(port).map_err(|e| format!("cannot open {port}: {e}"))?;
     raw(port)?;
     println!("--- {port}, Ctrl-C to stop ---");
     let mut out = io::stdout().lock();
@@ -289,7 +335,7 @@ fn doctor() -> Result<()> {
         ("the esp Rust toolchain (espup install)", matches!(&firmware_cargo, Ok(v) if !v.is_empty())),
         ("xtensa-esp-elf-gcc, from ~/export-esp.sh", found_with("xtensa-esp-elf-gcc", &esp_environment())),
         ("espflash or esptool", found("espflash") || found("esptool")),
-        ("a SIM card (--sim, NEWMODEM_SIM or newmodem.sim)", sim(&Options { port: None, sim: None }).ok().flatten().is_some()),
+        ("a SIM card (--sim, NEWMODEM_SIM or newmodem.sim)", sim(&Options::default()).ok().flatten().is_some()),
         ("a board plugged in", !candidates().is_empty()),
     ];
     for (what, ok) in checks {

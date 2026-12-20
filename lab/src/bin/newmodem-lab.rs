@@ -15,7 +15,7 @@ use nrwave::remote::{self, Line};
 use nrwave::stack::nas::Sim;
 use nrwave::zmq::{Error, SimulatedRadio};
 
-#[path = "shared/mod.rs"]
+#[path = "../../../src/bin/shared/mod.rs"]
 mod shared;
 use shared::{connect, failed, finish, read_sim, sib1, Then};
 
@@ -67,7 +67,7 @@ fn main() -> ExitCode {
                 return ExitCode::from(2);
             };
             let then = Then::Ping(sim, address.octets());
-            let radio = connect(station, listen).map(|radio| Storm::new(radio, bytes, level));
+            let radio = connect(station, listen, None).map(|radio| Storm::new(radio, bytes, level));
             finish(radio.and_then(|radio| sib1(radio, offset, centre_hz, None, then)))
         }
         ["move", station, listen, other, other_listen, offset, centre, card, address, control] => {
@@ -130,7 +130,7 @@ fn move_over(stations: [&str; 4], carrier: Carrier, sim: Sim, there: [u8; 4], co
     const ALL: u64 = 6_000;
 
     let [station, listen, other, other_listen] = stations;
-    let radio = connect(station, listen)?.with_other(other, other_listen)?;
+    let radio = connect(station, listen, None)?.with_other(other, other_listen)?;
     let mut memory = Box::new(Memory::new());
     let mut phone = Phone::new(radio, &mut memory, carrier);
     let camped = match phone.camp() {
@@ -334,7 +334,7 @@ impl Line for Pipe {
 }
 
 fn lend(station: &str, listen: &str) -> Result<(), Error> {
-    let mut radio = connect(station, listen)?;
+    let mut radio = connect(station, listen, None)?;
     match remote::serve(&mut radio, &mut Pipe, |e| eprintln!("radio: {e}")) {
         Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => Err(e.into()),
         _ => Ok(()),

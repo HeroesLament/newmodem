@@ -9,13 +9,14 @@ use nrwave::remote::{self, Error, RemoteRadio};
 use nrwave::stack::nas::Sim;
 use nrwave::ue::trial::{self, News};
 
+use crate::config;
 use crate::own::{self, Own, Trouble};
 use crate::play;
 use crate::radio::{clock, peek, Receiver};
 use crate::stream;
 use crate::usb::{Silence, Usb};
 
-const CARRIER: Carrier = Carrier { centre_hz: 2_489_000_000, ssb_offset: -10 };
+const CARRIER: Carrier = Carrier { centre_hz: config::CENTRE_HZ, ssb_offset: config::SSB_OFFSET };
 /// Where this board has to tune to hear the cell. Only a first guess.
 const CRYSTAL_KHZ: i32 = -8;
 /// Ticks of the [`clock`] in a millisecond.
@@ -118,8 +119,8 @@ const STAY: u64 = 14_000;
 /// operator's key as in the file for `newmodem ping`, in NEWMODEM_SIM. With it
 /// the board goes on the air by itself, see [`walk`].
 const CARD: Option<&str> = option_env!("NEWMODEM_SIM");
-/// Whom it pings then: the network's own end of the session.
-const THERE: [u8; 4] = [10, 45, 0, 1];
+/// Whom it pings then.
+const THERE: [u8; 4] = config::PING;
 
 /// The card the firmware was built with.
 fn card() -> Option<Sim> {
@@ -333,7 +334,7 @@ pub unsafe fn beacon(receiver: &mut Receiver, ring: *const Sample, step: u8, cou
     let burst = if kind == 2 {
         use nrwave::phy::{grid::Tuning, pucch, uplink::Modulator};
         let place = pucch::Place::common(1, 0, nrwave::phy::Pci::new(1).expect("small"), None, 25).expect("set 1");
-        let mut modulator = Modulator::new(burst, Tuning::new(2_489_000_000, 0));
+        let mut modulator = Modulator::new(burst, Tuning::new(config::CENTRE_HZ, 0));
         place.write(7, pucch::Report { answers: &[true], request: false }, &mut modulator);
         &mut burst[SLOT - 1_096..]
     } else {

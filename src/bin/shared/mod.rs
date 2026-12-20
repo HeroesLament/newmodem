@@ -45,11 +45,12 @@ pub fn failed(why: phone::Error<Error>) -> Result<bool, Error> {
     }
 }
 
-/// The simulated radio, at the rate the base station runs at: 7.68 MS/s
-/// unless `NEWMODEM_ZMQ_HZ` says otherwise.
-pub fn connect(station: &str, listen: &str) -> Result<SimulatedRadio, Error> {
-    let radio = SimulatedRadio::connect(station, listen)?;
-    let Some(hz) = std::env::var("NEWMODEM_ZMQ_HZ").ok().and_then(|hz| hz.parse().ok()) else {
+/// The simulated radio, at the base station's rate: `hz` if given, else
+/// worked out from what the base station sends, else 7.68 MS/s.
+pub fn connect(station: &str, listen: &str, hz: Option<u32>) -> Result<SimulatedRadio, Error> {
+    let mut radio = SimulatedRadio::connect(station, listen)?;
+    let Some(hz) = hz.map_or_else(|| radio.sense_rate(), |hz| Ok(Some(hz)))? else {
+        eprintln!("newmodem: cannot tell the base station's rate; taking 7.68 MS/s (--zmq-hz sets it)");
         return Ok(radio);
     };
     // Searching is done in the narrow channel; the phone widens it when the
@@ -57,7 +58,7 @@ pub fn connect(station: &str, listen: &str) -> Result<SimulatedRadio, Error> {
     let mut radio = radio.at_rate(hz);
     let narrow = nrwave::phy::Waveform::NARROW.sample_rate_hz();
     if !radio.set_sample_rate_hz(narrow)? {
-        eprintln!("newmodem: {hz} Hz is not {narrow} Hz times a power of two");
+        return Err(Error::Protocol("the base station's rate is not 7.68 MS/s times a power of two"));
     }
     Ok(radio)
 }
@@ -182,4 +183,24 @@ pub fn on_air(port: &str, card: &[u8], moving: Option<Moving>) -> io::Result<()>
         io::stdout().flush()?;
     }
     Ok(())
+}
+
+/// The serial port of the only ESP32-S3 board plugged in.
+pub fn board_port() -> Result<String, String> {
+    let prefixes: &[&str] = if cfg!(target_os = "macos") { &["cu.usbmodem"] } else { &["ttyACM", "ttyUSB"] };
+    let mut ports: Vec<String> = std::fs::read_dir("/dev")
+        .map(|entries| {
+            entries
+                .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                .filter(|name| prefixes.iter().any(|p| name.starts_with(p)))
+                .map(|name| format!("/dev/{name}"))
+                .collect()
+        })
+        .unwrap_or_default();
+    ports.sort();
+    match &ports[..] {
+        [one] => Ok(one.clone()),
+        [] => Err("no board found; plug one in, or give --port".into()),
+        many => Err(format!("more than one port, choose with --port: {}", many.join(" "))),
+    }
 }

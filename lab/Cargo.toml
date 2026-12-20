@@ -1,0 +1,10 @@
+[package]
+name = "newmodem-lab"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+description = "The author's test setups for newmodem: two cells, LibreSDR boards, recordings"
+
+[dependencies]
+nrwave = { path = "..", features = ["zmq"] }

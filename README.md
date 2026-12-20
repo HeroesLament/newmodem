@@ -30,8 +30,19 @@ facts about the hardware were learnt from them. See
 | `remote` | A radio at the other end of a serial line |
 | `zmq` | A simulated radio that speaks to OCUDU (feature `zmq`) |
 
-The phone built on it is called **newmodem**: a program for a PC in `src/bin`,
-and firmware for the ESP32-S3 in `firmware/`. `bench/` times the library there.
+The phone built on it is called **newmodem**: a program for a PC and firmware
+for the ESP32-S3.
+
+## Layout
+
+| Directory | What it is |
+|---|---|
+| `src/` | The library, `nrwave`, and the PC program `newmodem` (`src/bin`) |
+| `firmware/` | newmodem for the ESP32-S3; a crate of its own, as it builds with Espressif's toolchain |
+| `xtask/` | `cargo xtask`: builds, flashes and watches the firmware |
+| `bench/` | Times the library on the ESP32-S3 |
+| `tests/` | Tests against recordings of a live cell |
+| `lab/` | The author's test setups; nothing else depends on it |
 
 ## Using it
 
@@ -59,20 +70,17 @@ loop {
 
 ## Quick start
 
-On a PC, against an OCUDU or srsRAN cell on the ZeroMQ radio:
+On a PC, against an OCUDU or srsRAN gNB on the ZeroMQ radio:
 
 ```sh
-cargo test --features zmq
-cargo run --release --features zmq --bin newmodem -- \
-  ping gnb:4556 0.0.0.0:4557 -10 2489000000 my.sim 10.45.0.1
+cargo newmodem ping --arfcn 497800 --ssb-arfcn 497770 --sim my.sim
 ```
 
-`my.sim` holds the SIM card: identity (IMSI), key and OPc, separated by spaces.
-`-10` is where the cell's synchronisation block lies, in subcarriers from the
-centre of the channel (`dl_ssb_arfcn` in the gNB's log). For a cell wider than
-5 MHz set `NEWMODEM_ZMQ_HZ` to the gNB's sample rate, e.g. `15360000`.
-`newmodem-lab` has the test setups: two cells and a handover, interference,
-a board on the PC's radio.
+The two channel numbers are the `dl_arfcn` and `dl_ssb_arfcn` that the gNB
+prints when it starts. `my.sim` holds the SIM card: identity (IMSI), key and
+OPc, separated by spaces, as the core knows it. The gNB is looked for at
+`localhost:4556` (`--gnb`), its sample rate is found by itself, and the phone
+pings `10.45.0.1` (`--to`). `cargo newmodem help` lists the rest.
 
 On an ESP32-S3 board, with the [Espressif Rust toolchain](https://docs.espressif.com/projects/rust/book/)
 (`espup install`) and `cargo install espflash`:
@@ -80,10 +88,12 @@ On an ESP32-S3 board, with the [Espressif Rust toolchain](https://docs.espressif
 ```sh
 cp my.sim newmodem.sim     # git ignores it; built into the firmware
 cargo xtask doctor         # checks the tools, the SIM card and the board
-cargo xtask run            # builds, flashes, and shows what the board says
+cargo xtask run --arfcn 497800 --ssb-arfcn 497770
+                           # builds, flashes, and shows what the board says
 ```
 
 `cargo xtask help` lists the rest (`build`, `flash`, `monitor`, `ports`).
+The board transmits: read [Before you transmit](#before-you-transmit) first.
 
 ## The firmware
 
@@ -103,12 +113,11 @@ The cell it expects: 5 MHz, 15 kHz subcarriers, TDD with one uplink slot in
 five; tested on band n53. [Are we 5G yet?](ARE_WE_5G_YET.md) lists what is
 and is not supported.
 
-## Lab tools
+## The lab
 
-`src/bin` also holds tools for the author's test setup: `air` (recordings and
-the board over USB), `nrwatch` (OCUDU metrics) and `refcheck` (timing and
-frequency of two cells in a recording). The scripts in `firmware/` drive
-LibreSDR boards running nervezynq and are there as examples.
+[`lab/`](lab/README.md) holds the author's test setups, which need more than a
+PC and a board: two OCUDU cells and a handover, LibreSDR boards as cells,
+recordings. Nothing outside it depends on it.
 
 ## Before you transmit
 

@@ -7,3 +7,4 @@ license = "MIT OR Apache-2.0"
 description = "Builds, flashes and watches the newmodem firmware: cargo xtask help"
 
 [dependencies]
+nrwave = { path = ".." }

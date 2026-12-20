@@ -1,5 +1,6 @@
 //! Physical layer, after 3GPP TS 38.211, 38.212 and 38.213.
 
+pub mod arfcn;
 pub mod crc;
 pub mod fft;
 pub mod gold;

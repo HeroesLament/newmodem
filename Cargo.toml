@@ -12,7 +12,7 @@ categories = ["embedded", "no-std", "science"]
 keywords = ["5g", "nr", "modem", "radio", "dsp"]
 
 [workspace]
-members = [".", "xtask"]
+members = [".", "lab", "xtask"]
 exclude = ["bench", "firmware"]
 
 [lib]
@@ -31,22 +31,6 @@ zmq = ["std"]
 [[bin]]
 name = "newmodem"
 required-features = ["zmq"]
-
-[[bin]]
-name = "newmodem-lab"
-required-features = ["zmq"]
-
-[[bin]]
-name = "air"
-required-features = ["std"]
-
-[[bin]]
-name = "nrwatch"
-required-features = ["std"]
-
-[[bin]]
-name = "refcheck"
-required-features = ["std"]
 
 [profile.release]
 opt-level = 3

@@ -8,7 +8,8 @@ set -euo pipefail
 readonly LOG=target/camp-play.log
 
 main() {
-  cd "$(dirname "$0")/.."
+  cd "$(dirname "$0")/../.."
+  cargo build --quiet --release -p newmodem-lab --bin air
   local port=${1:?usage: camp.sh SERIAL_PORT TRANSMITTER ROUNDS}
   local transmitter=$2 rounds=$3 i
   ssh -o ConnectTimeout=5 "nerves@$transmitter" \

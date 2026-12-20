@@ -7,6 +7,9 @@
 #![no_main]
 #![feature(asm_experimental_arch)]
 
+#[path = "../config.rs"]
+#[allow(dead_code)]
+mod config;
 #[path = "../radio.rs"]
 #[allow(dead_code)]
 mod radio;
@@ -44,7 +47,7 @@ fn main() -> ! {
 
 fn work() {
     let mut receiver = Receiver::new(|_| ());
-    receiver.tune(2_489, -8, |_| ());
+    receiver.tune(config::CENTRE_MHZ, config::CENTRE_KHZ - 8, |_| ());
     receiver.gain(Some(78));
     let _ = write!(Usb, "up\r\n");
     for (mask, count) in [

@@ -25,6 +25,7 @@
 #![no_main]
 #![feature(asm_experimental_arch)]
 
+mod config;
 mod own;
 mod phone;
 mod play;

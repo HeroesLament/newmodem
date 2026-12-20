@@ -12,8 +12,7 @@ use crate::play;
 use crate::radio::{clock, Receiver};
 use crate::stream::{self, Copier, KEPT};
 
-/// Centre of the channel.
-const CENTRE_MHZ: u32 = 2_489;
+use crate::config::{CENTRE_KHZ, CENTRE_MHZ};
 /// The gain step that heard the cell best.
 const GAIN: u8 = 78;
 /// What is kept for sure, with room for a piece that is being written.
@@ -118,7 +117,7 @@ impl<'a, F: FnMut()> Own<'a, F> {
     /// # Safety
     /// `ring` has to be the one given to [`stream::run`].
     pub unsafe fn new(receiver: &'a mut Receiver, ring: *const Sample, khz: i32, alive: F) -> Self {
-        receiver.tune(CENTRE_MHZ, khz, |_| ());
+        receiver.tune(CENTRE_MHZ, CENTRE_KHZ + khz, |_| ());
         receiver.gain(Some(GAIN));
         stream::start();
         Self {
@@ -341,7 +340,7 @@ impl<F: FnMut()> Radio for Own<'_, F> {
         }
         // The other processor turns the radio round for what is to be sent.
         while !play::idle() {}
-        self.receiver.tune(CENTRE_MHZ, khz, |_| ());
+        self.receiver.tune(CENTRE_MHZ, CENTRE_KHZ + khz, |_| ());
         self.receiver.gain(Some(GAIN));
         // The clock goes on from here at another pace.
         let sample = stream::done() + SETTLING;
