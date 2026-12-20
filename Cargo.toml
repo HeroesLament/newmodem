@@ -12,6 +12,7 @@ categories = ["embedded", "no-std", "science"]
 keywords = ["5g", "nr", "modem", "radio", "dsp"]
 
 [workspace]
+members = [".", "xtask"]
 exclude = ["bench", "firmware"]
 
 [lib]

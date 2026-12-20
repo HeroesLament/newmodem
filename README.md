@@ -36,7 +36,9 @@ and firmware for the ESP32-S3 in `firmware/`. `bench/` times the library there.
 ## Using it
 
 Supply a radio by implementing `radio::Radio`: it records and sends bursts at
-given times, at 7.68 MS/s. Then each step gives the type for the next one:
+given times, at 7.68 MS/s, and at the higher rates of wider channels if it can
+(`set_sample_rate_hz`). The phone looks for the cell in the narrow channel and
+follows the width SIB1 gives. Then each step gives the type for the next one:
 
 ```rust
 let mut memory = Box::new(Memory::new());
@@ -55,14 +57,33 @@ loop {
 
 `Memory` is about 180 KB and belongs in a `static` on a microcontroller.
 
-## Building
+## Quick start
+
+On a PC, against an OCUDU or srsRAN cell on the ZeroMQ radio:
 
 ```sh
-cargo test --features zmq                                # on a PC
-cargo run --release --features zmq --bin newmodem        # shows its usage
-cargo +esp build --release --target xtensa-esp32s3-none-elf \
-  -Zbuild-std=core --features esp32s3                    # for the ESP32-S3
+cargo test --features zmq
+cargo run --release --features zmq --bin newmodem -- \
+  ping gnb:4556 0.0.0.0:4557 -10 2489000000 my.sim 10.45.0.1
 ```
+
+`my.sim` holds the SIM card: identity (IMSI), key and OPc, separated by spaces.
+`-10` is where the cell's synchronisation block lies, in subcarriers from the
+centre of the channel (`dl_ssb_arfcn` in the gNB's log). For a cell wider than
+5 MHz set `NEWMODEM_ZMQ_HZ` to the gNB's sample rate, e.g. `15360000`.
+`newmodem-lab` has the test setups: two cells and a handover, interference,
+a board on the PC's radio.
+
+On an ESP32-S3 board, with the [Espressif Rust toolchain](https://docs.espressif.com/projects/rust/book/)
+(`espup install`) and `cargo install espflash`:
+
+```sh
+cp my.sim newmodem.sim     # git ignores it; built into the firmware
+cargo xtask doctor         # checks the tools, the SIM card and the board
+cargo xtask run            # builds, flashes, and shows what the board says
+```
+
+`cargo xtask help` lists the rest (`build`, `flash`, `monitor`, `ports`).
 
 ## The firmware
 
@@ -71,17 +92,12 @@ It was developed on a Waveshare ESP32-S3 industrial controller; any ESP32-S3
 with an antenna on its Wi-Fi port should do. The Espressif Rust
 toolchain (`espup`) is needed.
 
-The SIM card is built in, from `NEWMODEM_SIM`: the identity (IMSI), the key
-and the OPc, separated by spaces, key and OPc in hex. Without it the board
-waits for orders over USB (`newmodem board`).
-
-```sh
-cd firmware
-NEWMODEM_SIM="001010000000001 <K> <OPc>" ./flash.sh /dev/cu.usbmodem1101
-```
-
-`flash.sh` writes the ESP-IDF bootloader and partition table in this directory
-with the program. Back up the board's flash first.
+The SIM card is built in, from `newmodem.sim` (or `--sim FILE`, or
+`NEWMODEM_SIM`): the identity (IMSI), the key and the OPc, separated by spaces,
+key and OPc in hex. Without it the board waits for orders over USB
+(`newmodem board`). `cargo xtask flash` writes the ESP-IDF bootloader and
+partition table in `firmware/` with the program. Back up the board's flash
+first (`espflash read-flash`).
 
 The cell it expects: 5 MHz, 15 kHz subcarriers, TDD with one uplink slot in
 five; tested on band n53. [Are we 5G yet?](ARE_WE_5G_YET.md) lists what is

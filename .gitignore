@@ -2,3 +2,4 @@
 /bench/*/target
 /firmware/target
 /.vscode
+/newmodem.sim

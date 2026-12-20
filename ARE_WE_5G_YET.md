@@ -43,13 +43,13 @@ Each feature has the strongest proof there is for it:
 
 | | Supported | Not supported |
 |---|---|---|
-| Channel | 5 MHz, 25 resource blocks | anything wider or narrower |
+| Channel | what SIB1 advertises: 5 MHz (25 resource blocks) on the ESP32-S3; 5 and 10 MHz (52) on a PC, Live | wider than 10 MHz, narrower than 5 MHz |
 | Subcarriers | 15 kHz | 30, 60, 120 kHz |
 | Duplex | TDD, one pattern; on the air one uplink slot in five | FDD, two patterns |
 | Antennas | 1 | MIMO, beams |
 | Modulation | QPSK | 16QAM and up |
-| Block size | up to 2,400 bits, one code block | larger blocks, LDPC base graph 1 |
-| Bandwidth parts | the first one | any other |
+| Block size | one code block: up to 2,400 bits on the ESP32-S3, 3,840 on a PC | more code blocks, LDPC base graph 1 |
+| Bandwidth parts | the first one, the whole carrier | any other, or one that starts above the carrier's edge |
 | Carriers | 1 | carrier aggregation, dual connectivity |
 
 The test cell is band n53 at 2489 MHz.
@@ -65,7 +65,7 @@ The test cell is band n53 at 2489 MHz.
 | Staying on a cell without a connection | Air | `phone` | follows it and reads SIB1 again; no paging |
 | Broadcast channel (PBCH, MIB) | Air | `phy::pbch` | blocks are not added up |
 | Control channel (PDCCH) | Air | `phy::pdcch` | common region; formats 0_0 and 1_0 |
-| ...own region | Part | `phy::pdcch` | Air, but only the lowest 24 blocks, 2 symbols, levels 4 and 8 |
+| ...own region | Part | `phy::pdcch` | from the lowest block, 2 symbols, levels 4 and 8; Air at 24 blocks, Live at 48 |
 | ...formats 0_1, 1_1, 2_x | No | | |
 | Data channel (PDSCH) | Air | `phy::pdsch` | mapping type A, allocation type 1 |
 | Repeats added up (HARQ) | Air | `phy::ldpc` | 2 blocks at a time |
