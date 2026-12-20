@@ -5,6 +5,7 @@ use crate::phone::{Connected, Error};
 use crate::radio::Radio;
 use crate::stack::nas::State;
 use crate::stack::net;
+use crate::ue::tally::{self, Count};
 
 /// Pings sent.
 pub const PINGS: u16 = 5;
@@ -19,6 +20,8 @@ pub enum News {
     Event(Event),
     /// The ping with this number came back after so many slots.
     Back(u16, u64),
+    /// Five seconds have passed, whatever else has or has not happened.
+    Tick,
 }
 
 /// Waits for an address and pings `there` every `pause` slots for as long as
@@ -37,7 +40,7 @@ pub fn stay<R: Radio>(
     /// Pings whose time of leaving is kept.
     const KEPT: usize = 16;
     let mut here = None;
-    let (mut next, mut number, mut back) = (0, 0u16, 0);
+    let (mut next, mut number, mut back) = (0, 0u16, 0u16);
     let mut sent = [0; KEPT];
     for time in 0..slots {
         let mut over = false;
@@ -47,10 +50,11 @@ pub fn stay<R: Radio>(
                     here = Some(*address);
                     next = time + pause;
                 }
-                Event::Network(State::Refused(_)) | Event::Released => over = true,
+                Event::Network(State::Refused(_)) | Event::Released | Event::Lost => over = true,
                 Event::Packet(p) => {
                     if let Some(i) = net::pong(p) {
-                        back += 1;
+                        back = back.wrapping_add(1);
+                        tally::count(Count::Ponged);
                         return news(time, News::Back(i, time - sent[i as usize % KEPT]));
                     }
                 }
@@ -61,10 +65,14 @@ pub fn stay<R: Radio>(
         if over {
             break;
         }
+        if time % 5_000 == 4_999 {
+            news(time, News::Tick);
+        }
         if let Some(here) = here.filter(|_| time >= next) {
             if phone.send(&net::ping(here, there, number)) {
                 sent[number as usize % KEPT] = time;
-                number += 1;
+                tally::count(Count::Pinged);
+                number = number.wrapping_add(1);
             }
             next = time + pause;
         }
@@ -95,7 +103,7 @@ pub fn run<R: Radio>(
                     here = Some(*address);
                     next = time + PAUSE;
                 }
-                Event::Network(State::Refused(_)) | Event::Released => over = true,
+                Event::Network(State::Refused(_)) | Event::Released | Event::Lost => over = true,
                 Event::Packet(p) => {
                     if let Some((i, &at)) = net::pong(p).and_then(|i| Some((i, sent.get(i as usize)?))) {
                         back += 1;

@@ -10,7 +10,7 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-nrwave = { path = "..", features = ["esp32s3"] }
+nrwave = { path = "..", features = ["esp32s3", "small-blocks"] }
 esp-hal = { version = "1", features = ["esp32s3", "unstable"] }
 # Brings the radio up, with Espressif's own library.
 esp-phy = { version = ">=0.1, <1", features = ["esp32s3"] }

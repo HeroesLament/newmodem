@@ -18,8 +18,8 @@ pub(crate) const SENT: usize = 864;
 
 /// Where bit `j` of the payload goes before scrambling (table 7.1.1-1).
 pub(crate) const ORDER: [u8; PAYLOAD] = [
-    16, 23, 18, 17, 8, 30, 10, 6, 24, 7, 0, 5, 3, 2, 1, 4, 9, 11, 12, 13, 14, 15, 19, 20, 21, 22,
-    25, 26, 27, 28, 29, 31,
+    16, 23, 18, 17, 8, 30, 10, 6, 24, 7, 0, 5, 3, 2, 1, 4, 9, 11, 12, 13, 14, 15, 19, 20, 21, 22, 25, 26, 27, 28, 29,
+    31,
 ];
 
 /// What a cell broadcasts in its synchronisation block.
@@ -136,9 +136,7 @@ fn soft_bits(block: &Block, pci: Pci, position: Position) -> [i8; SENT] {
         while next < PILOTS && (pilots[next].0, pilots[next].1) < (l, k) {
             next += 1;
         }
-        let near = |i: Option<usize>| {
-            i.and_then(|i| pilots.get(i)).filter(|p| p.0 == l && p.1.abs_diff(k) < 4)
-        };
+        let near = |i: Option<usize>| i.and_then(|i| pilots.get(i)).filter(|p| p.0 == l && p.1.abs_diff(k) < 4);
         let h = match (near(next.checked_sub(1)), near(Some(next))) {
             (Some(a), Some(b)) => {
                 let (wa, wb) = ((b.1 - k) as i32, (k - a.1) as i32);

@@ -39,8 +39,15 @@ impl Sss {
     pub(crate) const EMPTY: Self = Self { x0: [0; SYNC_LEN], x1: [0; SYNC_LEN] };
 
     /// Prepares the sequences.
-    pub fn new() -> Self {
-        let sign = |x: [i8; SYNC_LEN]| x.map(|b| 1 - 2 * b);
+    pub const fn new() -> Self {
+        const fn sign(mut x: [i8; SYNC_LEN]) -> [i8; SYNC_LEN] {
+            let mut i = 0;
+            while i < SYNC_LEN {
+                x[i] = 1 - 2 * x[i];
+                i += 1;
+            }
+            x
+        }
         let start = [1, 0, 0, 0, 0, 0, 0];
         Self { x0: sign(m_sequence(start, 4)), x1: sign(m_sequence(start, 1)) }
     }
@@ -60,11 +67,17 @@ impl Default for Sss {
 }
 
 /// `x(i+7) = x(i+tap) + x(i)`, as zeros and ones.
-fn m_sequence(start: [i8; 7], tap: usize) -> [i8; SYNC_LEN] {
+const fn m_sequence(start: [i8; 7], tap: usize) -> [i8; SYNC_LEN] {
     let mut x = [0; SYNC_LEN];
-    x[..7].copy_from_slice(&start);
-    for i in 0..SYNC_LEN - 7 {
+    let mut i = 0;
+    while i < 7 {
+        x[i] = start[i];
+        i += 1;
+    }
+    let mut i = 0;
+    while i < SYNC_LEN - 7 {
         x[i + 7] = x[i + tap] ^ x[i];
+        i += 1;
     }
     x
 }

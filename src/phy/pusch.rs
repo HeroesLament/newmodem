@@ -2,18 +2,19 @@
 
 use super::crc::crc16;
 use super::gold::Gold;
-use super::grid::{signs, start_and_length, Row, Span, BLOCKS};
+use super::grid::{signs, start_and_length, Row, Span};
 use super::kernel;
 use super::ldpc::{self, Code, Redundancy, Word, K_MAX};
 use super::pbch::DmrsPosition;
 use super::pdcch::Rnti;
 use super::pdsch::{block_size, pilot_symbols, RATES};
 use super::uplink::{Modulator, AMPLITUDE};
+use super::waveform::MAX_BLOCKS;
 use super::Pci;
 use crate::radio::Sample;
 
 /// Most bits a slot can hold.
-const SENT_MAX: usize = 2 * 12 * BLOCKS * 13;
+const SENT_MAX: usize = 2 * 12 * MAX_BLOCKS * 13;
 
 /// Permission to send a data block.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,9 +32,10 @@ pub struct Grant {
 }
 
 impl Grant {
-    /// Reads the resource blocks from their one `number`.
-    pub fn new(number: usize, span: Span, rate: u8, version: Redundancy) -> Option<Self> {
-        let (first_block, blocks) = start_and_length(number, BLOCKS)?;
+    /// Reads the resource blocks from their one `number`, among the `channel`
+    /// blocks of the uplink.
+    pub fn new(number: usize, channel: usize, span: Span, rate: u8, version: Redundancy) -> Option<Self> {
+        let (first_block, blocks) = start_and_length(number, channel)?;
         let grant = Self { first_block, blocks, span, rate, version };
         grant.size().map(|_| grant)
     }
@@ -92,7 +94,11 @@ const WEIGHTS: [u16; 16] =
 /// Picks `bits / 2` subcarriers out of `places`, evenly: every so many, and
 /// how many.
 fn spread(bits: usize, places: usize) -> (usize, usize) {
-    if bits >= 2 * places { (1, places) } else { (2 * places / bits.max(1), bits.div_ceil(2)) }
+    if bits >= 2 * places {
+        (1, places)
+    } else {
+        (2 * places / bits.max(1), bits.div_ceil(2))
+    }
 }
 
 /// Memory to prepare a block in (5 KB).
@@ -111,6 +117,9 @@ impl Encoder {
     /// What is left of the block is filled with zeros. False if the message is
     /// too long.
     #[must_use]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn write(
         &mut self,
         message: &[u8],
@@ -169,7 +178,7 @@ impl Encoder {
             if is_pilot(l) {
                 // Every other subcarrier stays empty, which leaves the others
                 // twice the power. The sequence covers the whole channel.
-                let signs: [u8; (6 * BLOCKS).div_ceil(4)] = signs(number, l, pci.get() as u32, 0);
+                let signs: [u8; (6 * MAX_BLOCKS).div_ceil(4)] = signs(number, l, pci.get() as u32, 0);
                 let mut values = Row::ZERO;
                 kernel::signed(&signs, AMPLITUDE, values.vectors_mut());
                 for (i, two) in row.0[from..from + per_symbol].chunks_exact_mut(2).enumerate() {
@@ -180,8 +189,8 @@ impl Encoder {
             }
             // The first bits of all subcarriers come before the second. Four
             // subcarriers take one byte.
-            let mut scramble = [0u8; 3 * BLOCKS];
-            let mut signs = [0u8; 3 * BLOCKS];
+            let mut scramble = [0u8; 3 * MAX_BLOCKS];
+            let mut signs = [0u8; 3 * MAX_BLOCKS];
             // Sixteen subcarriers at once, as far as that goes.
             let whole = 3 * grant.blocks / 4;
             for (w, (s, c)) in signs.chunks_exact_mut(4).zip(scramble.chunks_exact_mut(4)).take(whole).enumerate() {
@@ -249,19 +258,19 @@ const DATA: i16 = 8192;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::phy::ldpc::Kept;
     use crate::phy::grid::{Slot, Tuning, RECORDING};
     use crate::phy::ldpc::Decoder;
+    use crate::phy::ldpc::Kept;
     use crate::phy::pdcch::{Announcement, Region};
     use crate::phy::pdsch::{Block, BYTES_MAX};
-    use crate::phy::{Aligned, EARLY, SLOT};
+    use crate::phy::{Aligned, Spacing, Waveform, EARLY, MAX_SLOT};
 
     /// Up and downlink look the same, so that the phone can hear itself.
     #[test]
     fn the_receiver_reads_it() {
         let pci = Pci::new(1).unwrap();
         let region = Region::for_tests(pci);
-        let tuning = Tuning { centre_hz: 2_489_000_000, offset_hz: 90 };
+        let tuning = Tuning::new(2_489_000_000, 90);
         let sender = Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 };
         let mut encoder = Box::new(Encoder::new());
         let mut decoder = Box::new(Decoder::new());
@@ -285,10 +294,48 @@ mod tests {
             let block = Block::new(place, &region, span).unwrap();
             assert_eq!(block.bytes(), grant.bytes());
             let mut got = [0; BYTES_MAX];
-            assert!(block.receive(&slot, 7, &region, Rnti(0x4601), &mut decoder, &mut Kept::new(), &mut got).is_some(), "{grant:?}");
+            assert!(
+                block.receive(&slot, 7, &region, Rnti(0x4601), &mut decoder, &mut Kept::new(), &mut got).is_some(),
+                "{grant:?}"
+            );
             assert_eq!(&got[..message.len()], message);
         }
-        assert_eq!(SLOT, RECORDING - 8);
+        assert_eq!(MAX_SLOT, RECORDING - 8);
+    }
+
+    /// The same in the widest channel the build has room for, with a larger
+    /// transform.
+    #[test]
+    fn the_receiver_reads_it_in_a_wider_channel() {
+        let Some(wave) = Waveform::new(Spacing::Khz15, crate::phy::MAX_BLOCKS) else { return };
+        let pci = Pci::new(1).unwrap();
+        let region = Region::for_tests(pci).in_wave_for_tests(wave).own();
+        let tuning = Tuning { wave, ..Tuning::new(2_489_000_000, 90) };
+        let sender = Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 };
+        let mut encoder = Box::new(Encoder::new());
+        let mut decoder = Box::new(Decoder::new());
+        let n = wave.blocks();
+        for (first_block, blocks, rate) in [(0, n, 0), (n - 6, 6, 2), (n / 2, 10, 4), (3, 20, 1)] {
+            let span = Span { start: 0, symbols: 14 };
+            let version = Redundancy::FIRST;
+            let grant = Grant { first_block, blocks, span, rate, version };
+            if grant.size().is_none() {
+                continue;
+            }
+            let message: Vec<u8> = (0..grant.bytes()).map(|i| (i as u8).wrapping_mul(37) ^ 0xa5).collect();
+            let mut burst = Box::new(Aligned([Sample::ZERO; RECORDING + EARLY]));
+            let mut modulator = Modulator::new(&mut burst.0[EARLY..], tuning);
+            assert!(encoder.write(&message, &grant, 7, &sender, Acks::NONE, &mut modulator));
+
+            let mut slot = Box::new(Slot::ZERO);
+            slot.load(burst.0[..RECORDING].try_into().unwrap(), 0..14, tuning);
+            let place = Announcement { first_block, blocks, time: 0, spread: false, rate, version: 0 };
+            let block = Block::new(place, &region, span).unwrap();
+            let mut got = [0; BYTES_MAX];
+            let miss = block.receive(&slot, 7, &region, Rnti(0x4601), &mut decoder, &mut Kept::new(), &mut got);
+            assert!(miss.is_some(), "{grant:?}");
+            assert_eq!(&got[..message.len()], message, "{grant:?}");
+        }
     }
 
     #[test]
@@ -297,7 +344,7 @@ mod tests {
         let region = Region::for_tests(pci).own();
         let sender = Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 };
         let span = Span { start: 0, symbols: 14 };
-        let tuning = |offset_hz| Tuning { centre_hz: 2_489_000_000, offset_hz };
+        let tuning = |offset_hz| Tuning::new(2_489_000_000, offset_hz);
         let grant = Grant { first_block: 4, blocks: 6, span, rate: 2, version: Redundancy::FIRST };
         let message = vec![0x5a; grant.bytes()];
         for (hz, late) in [(0, 0i32), (300, 3), (-500, -4), (40, 7)] {

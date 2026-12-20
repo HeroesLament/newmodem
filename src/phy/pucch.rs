@@ -4,7 +4,7 @@
 
 use super::fft::root;
 use super::gold::Gold;
-use super::grid::{Row, BLOCKS};
+use super::grid::Row;
 use super::math::rotate;
 use super::uplink::{Modulator, AMPLITUDE};
 use super::Pci;
@@ -60,13 +60,13 @@ impl Place {
     /// uses before the phone has its own, and `number`, 0 to 15, of the
     /// resource in it. `None` for sets other than 1, which version 1 does not
     /// know.
-    pub fn common(set: u8, number: usize, pci: Pci, hopping_id: Option<u16>) -> Option<Self> {
-        if set != 1 || number >= 16 {
+    pub fn common(set: u8, number: usize, pci: Pci, hopping_id: Option<u16>, channel: usize) -> Option<Self> {
+        if set != 1 || number >= 16 || channel < 8 {
             return None;
         }
         // The second half of the resources starts at the other edge.
         let from_edge = number % 8 / SHIFTS.len();
-        let (low, high) = (from_edge, BLOCKS - 1 - from_edge);
+        let (low, high) = (from_edge, channel - 1 - from_edge);
         let blocks = if number < 8 { [low, high] } else { [high, low] };
         let shift = SHIFTS[number % 8 % SHIFTS.len()];
         Some(Self { blocks, start: 12, symbols: 2, shift, id: hopping_id.unwrap_or(pci.get()) })
@@ -93,7 +93,8 @@ impl Place {
 }
 
 /// Phases of the base sequences in eighths of a turn, TS 38.211, table
-/// 5.2.2.2-2.
+/// 5.2.2.2-2. Transcribed from OCUDU's copy of the table. See THIRD_PARTY.md and
+/// LICENSES/OCUDU-BSD-3-Clause-Open-MPI.txt.
 #[rustfmt::skip]
 static BASE: [[i8; 12]; 30] = [
     [-3, 1, -3, -3, -3, 3, -3, -1, 1, 1, 1, -3],
@@ -135,7 +136,7 @@ mod tests {
     #[test]
     fn resources_are_those_of_the_standard() {
         let pci = Pci::new(1).unwrap();
-        let place = |n| Place::common(1, n, pci, None).map(|a| (a.blocks, a.shift)).unwrap();
+        let place = |n| Place::common(1, n, pci, None, 25).map(|a| (a.blocks, a.shift)).unwrap();
         assert_eq!(place(0), ([0, 24], 0));
         assert_eq!(place(2), ([0, 24], 8));
         assert_eq!(place(7), ([2, 22], 4));

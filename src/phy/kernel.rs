@@ -60,8 +60,7 @@ pub struct Check {
 
 impl Check {
     /// Before any bit has been seen.
-    pub const START: Self =
-        Self { first: Bytes([i8::MAX; 16]), second: Bytes([i8::MAX; 16]), sign: Bytes::ZERO };
+    pub const START: Self = Self { first: Bytes([i8::MAX; 16]), second: Bytes([i8::MAX; 16]), sign: Bytes::ZERO };
 }
 
 /// The values of a slice in a row.

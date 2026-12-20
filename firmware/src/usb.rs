@@ -12,6 +12,24 @@ const STATE: usize = 0x6003_8004;
 const ROOM: u32 = 1 << 1;
 const WAITING: u32 = 1 << 2;
 const FLUSH: u32 = 1;
+/// The number of the USB frame, which a host counts up every millisecond.
+const FRAME: usize = 0x6003_8024;
+const FRAME_NUMBER: u32 = 0x7ff;
+
+/// Text is not written at all: there is no host, as on a battery, where even
+/// asking whether there is room for it may take time the phone does not have.
+static MUTE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Looks for 3 ms whether a host is there, and writes text from now on only
+/// if one is. Returns whether one is.
+pub fn look_for_host() -> bool {
+    let before = peek(FRAME) & FRAME_NUMBER;
+    let start = clock();
+    while clock() - start < 48_000 {}
+    let there = peek(FRAME) & FRAME_NUMBER != before;
+    MUTE.store(!there, core::sync::atomic::Ordering::Relaxed);
+    there
+}
 
 /// Ticks to wait for someone to take or send the next bytes: 2 s.
 const PATIENCE: u64 = 32_000_000;
@@ -70,8 +88,15 @@ impl Line for Usb {
 
 impl fmt::Write for Usb {
     fn write_str(&mut self, s: &str) -> fmt::Result {
-        // It does not matter if nobody is listening.
-        let _ = self.send(s.as_bytes(), PATIENCE_TEXT);
+        // It does not matter if nobody is listening. Once nobody has, as on
+        // a battery, nothing waits for anybody again until there is room.
+        static GONE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+        let gone = GONE.load(core::sync::atomic::Ordering::Relaxed);
+        if MUTE.load(core::sync::atomic::Ordering::Relaxed) || gone && peek(STATE) & ROOM == 0 {
+            return Ok(());
+        }
+        let sent = self.send(s.as_bytes(), PATIENCE_TEXT);
+        GONE.store(sent.is_err(), core::sync::atomic::Ordering::Relaxed);
         Ok(())
     }
 }

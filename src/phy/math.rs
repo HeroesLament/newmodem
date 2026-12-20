@@ -117,12 +117,15 @@ pub(crate) const fn const_sin(turns: f64) -> f64 {
     sum
 }
 
-/// Rounds to 15 fraction bits; one becomes 32767.
+/// Rounds to 15 fraction bits; one becomes 32767 and minus one -32767, so
+/// that no table holds -32768, which [`rotate`] does not take.
 pub(crate) const fn q15(x: f64) -> i16 {
     let v = x * 32768.0;
     let r = if v >= 0.0 { v + 0.5 } else { v - 0.5 } as i32;
     if r > 32767 {
         32767
+    } else if r < -32767 {
+        -32767
     } else {
         r as i16
     }

@@ -2,9 +2,9 @@ use core::fmt::Write;
 use core::hint::black_box;
 use core::ptr::addr_of_mut;
 
+use nrwave::phy::crc::crc16;
 use nrwave::phy::fft::{self, Symbol};
 use nrwave::phy::grid::{Slot, Tuning, RECORDING as LENGTH};
-use nrwave::phy::crc::crc16;
 use nrwave::phy::ldpc::{self, Decoder, Redundancy};
 use nrwave::phy::pbch::{Broadcast, DmrsPosition, Mib, Spacing};
 use nrwave::phy::pdcch::{Announcement, Region, Rnti, REGION_BLOCKS};
@@ -55,10 +55,10 @@ pub fn run(mhz: u32) {
     let (grid, decoder, kept) =
         unsafe { (&mut *addr_of_mut!(GRID), &mut *addr_of_mut!(DECODER), &mut *addr_of_mut!(KEPT)) };
     let region = Region::new(&CELL, -10).unwrap();
-    let tuning = Tuning { centre_hz: 2_489_000_000, offset_hz: 0 };
+    let tuning = Tuning::new(2_489_000_000, 0);
 
     let (mut x, mut y) = (Symbol::ZERO, Symbol::ZERO);
-    let (_, cycles) = timed(|| fft::channel(black_box(&RECORDING), 3, &mut y, &mut x));
+    let (_, cycles) = timed(|| fft::channel(black_box(&RECORDING), nrwave::phy::Waveform::NARROW, 3, &mut y, &mut x));
     report("one symbol, FFT and frequency", cycles, mhz);
     let code = Code::new(61, 432).unwrap();
     let (_, cycles) = timed(|| Code::new(black_box(61), black_box(432)));

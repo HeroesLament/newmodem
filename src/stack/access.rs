@@ -2,8 +2,9 @@
 //! section 6.3.2 (`ServingCellConfigCommonSIB` and what it is made of).
 
 use super::bits::{Malformed, Reader};
-use crate::phy::grid::{Span, BLOCKS};
+use crate::phy::grid::{start_and_length, Span};
 use crate::phy::prach::Occasions;
+use crate::phy::MAX_BLOCKS;
 
 /// Times to choose from for one kind of block.
 const TIMES: usize = 16;
@@ -33,6 +34,9 @@ pub struct Access {
     pub advance: u16,
     /// Who sends when.
     pub turns: Turns,
+    /// Resource blocks of the channel, both ways: the carrier, which the first
+    /// part of the bandwidth covers whole.
+    pub blocks: usize,
 }
 
 /// How down and uplink take turns.
@@ -68,7 +72,7 @@ impl Access {
         if !has_uplink || has_second_uplink || !has_turns {
             return Err(Malformed);
         }
-        let downlink = downlink(r)?;
+        let (downlink, blocks) = downlink(r)?;
 
         // Frequencies of the uplink.
         let [extended, bands_listed, has_point, has_power, shifted] = r.flags()?;
@@ -76,7 +80,9 @@ impl Access {
             bands(r)?;
         }
         r.skip(has_point, 22)?;
-        carriers(r)?;
+        if carriers(r)? != blocks {
+            return Err(Malformed);
+        }
         r.skip(has_power, 6)?;
         r.skip_extensions(extended)?;
         // Its first part.
@@ -84,7 +90,7 @@ impl Access {
         if shifted || !has_access || !has_data || !has_control {
             return Err(Malformed);
         }
-        bandwidth(r)?;
+        bandwidth(r, blocks)?;
         setup(r)?;
         let (occasions, preambles, attempts, window, contention) = random_access(r)?;
         setup(r)?;
@@ -118,23 +124,28 @@ impl Access {
             hopping_id,
             advance,
             turns: turns(r)?,
+            blocks,
         })
     }
 }
 
 /// Passes the mark between settings and their removal.
 fn setup(r: &mut Reader<'_>) -> Result<(), Malformed> {
-    if r.flag()? { Ok(()) } else { Err(Malformed) }
+    if r.flag()? {
+        Ok(())
+    } else {
+        Err(Malformed)
+    }
 }
 
-fn downlink(r: &mut Reader<'_>) -> Result<[Option<Span>; TIMES], Malformed> {
+fn downlink(r: &mut Reader<'_>) -> Result<([Option<Span>; TIMES], usize), Malformed> {
     let outer = r.flag()?;
     bands(r)?;
     r.skip(true, 12)?;
-    carriers(r)?;
+    let blocks = carriers(r)?;
 
     let [extended, has_control, has_data] = r.flags()?;
-    bandwidth(r)?;
+    bandwidth(r, blocks)?;
     if has_control {
         setup(r)?;
         search_spaces(r)?;
@@ -178,7 +189,7 @@ fn downlink(r: &mut Reader<'_>) -> Result<[Option<Span>; TIMES], Malformed> {
     }
     r.skip_extensions(extended)?;
     r.skip_extensions(outer)?;
-    Ok(times)
+    Ok((times, blocks))
 }
 
 fn bands(r: &mut Reader<'_>) -> Result<(), Malformed> {
@@ -196,25 +207,33 @@ fn bands(r: &mut Reader<'_>) -> Result<(), Malformed> {
     Ok(())
 }
 
-/// Checks that the grid is the one the physical layer works with.
-fn carriers(r: &mut Reader<'_>) -> Result<(), Malformed> {
-    let mut fits = false;
+/// Resource blocks of the carrier at 15 kHz, if it starts at point A and the
+/// build has room for it.
+fn carriers(r: &mut Reader<'_>) -> Result<usize, Malformed> {
+    let mut fits = None;
     for _ in 0..=r.number(3)? {
         let extended = r.flag()?;
         let (offset, spacing, blocks) = (r.number(12)?, r.number(3)?, r.number(9)? + 1);
-        fits |= offset == 0 && spacing == 0 && blocks == BLOCKS as u64;
+        if offset == 0 && spacing == 0 && blocks as usize <= MAX_BLOCKS {
+            fits = Some(blocks as usize);
+        }
         r.skip_extensions(extended)?;
     }
-    if fits { Ok(()) } else { Err(Malformed) }
+    fits.ok_or(Malformed)
 }
 
-/// Checks that the first part of the bandwidth is all of it.
-fn bandwidth(r: &mut Reader<'_>) -> Result<(), Malformed> {
+/// Checks that the first part of the bandwidth is the whole carrier of
+/// `blocks`.
+fn bandwidth(r: &mut Reader<'_>, blocks: usize) -> Result<(), Malformed> {
     let long_prefix = r.flag()?;
     let (place, spacing) = (r.number(16)?, r.number(3)?);
-    // Start 0 and all blocks, among 275.
-    let all = 275 * (BLOCKS as u64 - 1);
-    if !long_prefix && place == all && spacing == 0 { Ok(()) } else { Err(Malformed) }
+    // Start and length among 275 blocks (TS 38.214, section 5.1.2.2.2).
+    let whole = start_and_length(place as usize, 275) == Some((0, blocks));
+    if !long_prefix && whole && spacing == 0 {
+        Ok(())
+    } else {
+        Err(Malformed)
+    }
 }
 
 /// Checks that calls are announced where SIB1 was, in every slot.
@@ -237,7 +256,11 @@ fn search_spaces(r: &mut Reader<'_>) -> Result<(), Malformed> {
     r.skip(paging, 6)?;
     let id = r.optional(access, 6)?;
     r.skip_extensions(extended)?;
-    if id.is_some_and(|id| usable >> id & 1 == 1) { Ok(()) } else { Err(Malformed) }
+    if id.is_some_and(|id| usable >> id & 1 == 1) {
+        Ok(())
+    } else {
+        Err(Malformed)
+    }
 }
 
 fn search_space(r: &mut Reader<'_>) -> Result<(u64, bool), Malformed> {
@@ -353,7 +376,11 @@ fn control(r: &mut Reader<'_>) -> Result<(u8, Option<u16>), Malformed> {
     r.skip(has_level, 8)?;
     r.skip_extensions(extended)?;
     // Sequences that change from slot to slot are not known here.
-    if hopping == 0 { Ok((set, id)) } else { Err(Malformed) }
+    if hopping == 0 {
+        Ok((set, id))
+    } else {
+        Err(Malformed)
+    }
 }
 
 fn turns(r: &mut Reader<'_>) -> Result<Turns, Malformed> {

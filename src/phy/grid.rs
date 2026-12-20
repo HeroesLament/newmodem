@@ -3,15 +3,11 @@
 use super::fft::{self, Symbol};
 use super::gold::Gold;
 use super::kernel::{self, Bytes, Lanes};
-use super::{CP, CP_LONG, FFT_SIZE, SAMPLE_RATE_HZ, SLOT};
+use super::waveform::{Waveform, MAX_SLOT, MAX_WIDTH};
 use crate::radio::Sample;
 
-/// Resource blocks of the channel.
-pub const BLOCKS: usize = 25;
-/// Subcarriers of the channel.
-pub const WIDTH: usize = 12 * BLOCKS;
 /// Symbols in a slot.
-pub const SYMBOLS: usize = 14;
+pub use super::waveform::SYMBOLS;
 
 /// How the radio is tuned, and by how much it misses the cell.
 ///
@@ -24,20 +20,30 @@ pub struct Tuning {
     pub centre_hz: u32,
     /// How much higher the cell is, in hertz.
     pub offset_hz: i32,
+    /// The signal the radio samples: rate, transform and channel.
+    pub wave: Waveform,
 }
 
 impl Tuning {
+    /// The radio at `centre_hz`, with the cell `offset_hz` higher, in the
+    /// narrow waveform.
+    pub const fn new(centre_hz: u32, offset_hz: i32) -> Self {
+        Self { centre_hz, offset_hz, wave: Waveform::NARROW }
+    }
+
     /// By how much symbol `l` of a slot has to be turned to take the radio out
     /// of it, in 512ths of a turn.
     pub(crate) fn phase(&self, l: usize) -> i32 {
-        let rate = SAMPLE_RATE_HZ as u64;
-        let body = symbol_start(l);
+        let wave = self.wave.fixed();
+        let rate = wave.sample_rate_hz() as u64;
+        let body = symbol_start(wave, l) as u64;
         // The carrier starts every symbol with the same phase, the radio's
         // oscillator runs on (TS 38.211, section 5.4).
-        let turned = self.centre_hz as u64 % rate * body as u64 % rate;
-        let back = (turned as u32 / (SAMPLE_RATE_HZ / FFT_SIZE as u32)) as i32;
+        let turned = self.centre_hz as u64 % rate * body % rate;
+        let back = (turned * 512 / rate) as i32;
         // The drift up to the middle of the symbol.
-        let drift = self.offset_hz * (body + FFT_SIZE / 2) as i32 / (SAMPLE_RATE_HZ as i32 / FFT_SIZE as i32);
+        let middle = body as i64 + wave.fft() as i64 / 2;
+        let drift = (self.offset_hz as i64 * middle * 512 / rate as i64) as i32;
         back - drift
     }
 }
@@ -72,7 +78,7 @@ pub(crate) fn start_and_length(number: usize, size: usize) -> Option<(usize, usi
 /// Subcarriers of one symbol, aligned for vector units.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(C, align(16))]
-pub struct Row(pub [Sample; WIDTH]);
+pub struct Row(pub [Sample; MAX_WIDTH]);
 
 /// Subcarriers of one symbol, as received.
 #[derive(Clone, Copy, Debug)]
@@ -91,7 +97,7 @@ impl core::ops::Deref for Received {
 
 impl Row {
     /// A silent row.
-    pub const ZERO: Self = Self([Sample::ZERO; WIDTH]);
+    pub const ZERO: Self = Self([Sample::ZERO; MAX_WIDTH]);
 
     pub(crate) fn vectors_mut(&mut self) -> &mut [Lanes] {
         super::vectors_mut(&mut self.0)
@@ -99,15 +105,15 @@ impl Row {
 
     /// The row as vectors of four subcarriers.
     #[allow(unsafe_code)]
-    pub(crate) fn lanes(&self) -> &[Lanes; WIDTH / 4] {
-        // SAFETY: both are 600 `i16` in a row, aligned to 16 bytes.
+    pub(crate) fn lanes(&self) -> &[Lanes; MAX_WIDTH / 4] {
+        // SAFETY: both are `2 * MAX_WIDTH` `i16` in a row, aligned to 16 bytes.
         unsafe { &*core::ptr::from_ref(self).cast() }
     }
 }
 
 /// Samples a recording of a slot has to hold: the vector units read a little
 /// past the end.
-pub const RECORDING: usize = SLOT + 8;
+pub const RECORDING: usize = MAX_SLOT + 8;
 
 /// One slot as subcarriers (21 KB).
 pub struct Slot {
@@ -117,17 +123,23 @@ pub struct Slot {
 
 impl Slot {
     /// A silent slot.
-    pub const ZERO: Self = Self { rows: [Received { row: Row::ZERO, halvings: 0 }; SYMBOLS], scratch: [Symbol::ZERO; 2] };
+    pub const ZERO: Self =
+        Self { rows: [Received { row: Row::ZERO, halvings: 0 }; SYMBOLS], scratch: [Symbol::ZERO; 2] };
 
     /// Turns the symbols in `range` of a recording into subcarriers. The
     /// recording starts [`EARLY`](super::EARLY) samples before the slot.
     ///
     /// # Panics
     /// If `range` goes past the slot.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn load(&mut self, recording: &[Sample; RECORDING], range: core::ops::Range<usize>, tuning: Tuning) {
         let [x, scratch] = &mut self.scratch;
+        let wave = tuning.wave.fixed();
         for l in range {
-            let halvings = fft::channel(&recording[symbol_start(l)..], tuning.phase(l), scratch, x);
+            let at = symbol_start(wave, l);
+            let halvings = fft::channel(&recording[at..], wave, tuning.phase(l), scratch, x);
             let received = &mut self.rows[l];
             received.halvings = halvings;
             kernel::copy(x.vectors(), received.row.vectors_mut());
@@ -141,11 +153,12 @@ impl Slot {
 }
 
 /// Samples from the start of a slot to the body of one of its symbols.
-pub(crate) const fn symbol_start(l: usize) -> usize {
-    (l + 1) * CP + (l / 7 + 1) * (CP_LONG - CP) + l * FFT_SIZE
+pub(crate) const fn symbol_start(wave: Waveform, l: usize) -> usize {
+    let wave = wave.fixed();
+    wave.symbol_start(l) + wave.cp(l)
 }
 
-const _: () = assert!(symbol_start(SYMBOLS - 1) + FFT_SIZE == SLOT);
+const _: () = assert!(symbol_start(Waveform::NARROW, SYMBOLS - 1) + 512 == 7_680);
 
 /// The sequence of the reference signals of symbol `l` in slot `number` (TS
 /// 38.211, sections 7.4.1.1.1 and 7.4.1.3.1), two bits for each subcarrier.

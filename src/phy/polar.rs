@@ -58,11 +58,7 @@ impl Code {
                 for i in 0..n - e {
                     usable[code.interleaved(i)] = false;
                 }
-                let also = if 4 * e >= 3 * n {
-                    (3 * n).div_ceil(4) - e / 2
-                } else {
-                    (9 * n).div_ceil(16) - e / 4
-                };
+                let also = if 4 * e >= 3 * n { (3 * n).div_ceil(4) - e / 2 } else { (9 * n).div_ceil(16) - e / 4 };
                 usable[..also].fill(false);
             }
             Matching::Shorten => {
@@ -137,6 +133,9 @@ impl Code {
     ///
     /// # Panics
     /// If `soft` does not hold `e` values or `bits` does not hold `k`.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn decode(&self, soft: &[i8], bits: &mut [u8]) {
         assert_eq!(soft.len(), self.e, "soft bits");
         assert_eq!(bits.len(), self.k, "message bits");
@@ -192,6 +191,9 @@ impl Code {
     /// Decodes one stretch of the code word, which starts at byte `at` of
     /// [`info`](Self::info): `soft` in, the code word out in `signs`, as +1
     /// for 0 and -1 for 1. `scratch` is working space of the same length.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     fn cancel(&self, at: usize, soft: &[Lanes], scratch: &mut [Lanes], signs: &mut [Lanes]) {
         let end = at + soft.len();
         let count = (self.before[end] - self.before[at]) as usize;
@@ -253,7 +255,13 @@ fn small(soft: &[i16; LANES], info: u8) -> u8 {
     let v = soft.map(i32::from);
     match info {
         0 => 0,
-        0x80 => if v.iter().sum::<i32>() < 0 { 0xff } else { 0 },
+        0x80 => {
+            if v.iter().sum::<i32>() < 0 {
+                0xff
+            } else {
+                0
+            }
+        }
         0xfe => parity(&v),
         0xff => hard(soft),
         _ => {

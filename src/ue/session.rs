@@ -1,29 +1,50 @@
 //! A phone with a connection: every slot, what to hear, what to say, and the
 //! messages that this carries.
 
-use super::{start, Link, Message, Receiver, Transfer};
+use super::{Among, Heard, Link, Message, Receiver, Transfer};
 use crate::crypto::aes::Aes;
 use crate::crypto::sha256::{derive, Hash};
 use crate::phy::grid::Span;
 use crate::phy::ldpc::Redundancy;
 use crate::phy::pdcch::{Announcement, Assignment, Permission, Region, Rnti};
+use crate::phy::pdsch::BYTES_MAX;
 use crate::phy::pucch::Report;
 use crate::phy::pusch::{Acks, Grant, Sender};
-use crate::phy::pdsch::BYTES_MAX;
-use crate::phy::uplink::Modulator;
-use crate::phy::{EARLY, SLOT};
+use crate::phy::ssb::Sss;
+use crate::phy::uplink::{slot_samples, Modulator};
+use crate::phy::Pci;
+use crate::phy::{Waveform, EARLY};
 use crate::radio::Radio;
 use crate::stack::mac::{self, Builder, Part};
 use crate::stack::nas::{short, Nas, Sim, State};
 use crate::stack::packet::Packet;
 use crate::stack::pdcp::{Bearer, Keys};
 use crate::stack::rlc;
-use crate::stack::rrc::{self, Command, Move, Settings};
+use crate::stack::rrc::{self, Command, Measured, Move, Settings};
 use crate::stack::schema::Tag;
+use crate::ue::tally::{self, Count};
 
 /// Fewest slots between a slot and the first one whose burst it can still
 /// change. No cell that this phone can follow asks for less.
 const NOTICE: u64 = 4;
+/// Microseconds before a slot at which its burst is decided whatever else is
+/// going on: later, hearing the next slot first would make it too late.
+const LAST_CALL_US: i64 = 2_000;
+/// Microseconds that reading one block may take, at most.
+const BLOCK_TIME_US: i64 = 2_250;
+
+/// Samples of `wave` in `us` microseconds.
+const fn samples_in(wave: Waveform, us: i64) -> i64 {
+    us * wave.sample_rate_hz() as i64 / 1_000_000
+}
+/// Requests for permission in a row without one, after which the cell is taken
+/// for lost: the most that TS 38.331 lets a cell set as sr-TransMax.
+pub const ASKS: u16 = 64;
+/// Slots without a single call from the cell after which it is taken for
+/// lost too: it may have let the phone go while the phone had nothing to ask.
+pub const QUIET: u64 = 5_000;
+/// Slots between two reports of the power that is left.
+const REPORT: u64 = 200;
 /// Most of them that are made use of.
 const NOTICE_MOST: u64 = 8;
 /// Slots planned ahead.
@@ -51,6 +72,9 @@ pub enum Event {
     Packet(Packet),
     /// The cell ended the connection.
     Released,
+    /// The cell no longer answers: the phone asked for permission to send
+    /// [`ASKS`] times in a row and got none.
+    Lost,
     /// The cell sends the phone on to the cell with this identity.
     Moving(u16),
     /// The cell it was sent to has heard the phone.
@@ -118,6 +142,16 @@ pub struct Session {
     notice: u64,
     /// The last slot whose burst has been decided.
     said: u64,
+    /// Requests for permission since the last one.
+    asked: u16,
+    /// The slot of the last call from the cell, or the first slot.
+    heard: u64,
+    /// Decibels by which the cell has asked for more power, in all.
+    power: i16,
+    /// What the radio has left up to its strongest, if it can tell, and the
+    /// slot in which the cell was last told.
+    headroom: Option<i8>,
+    told: u64,
     /// Where the time goes, for finding out: slots with nothing for this
     /// phone, with a permission, and with a block; and the samples spent in
     /// them on hearing, fetching, blocks that are due, deciding what to send,
@@ -131,7 +165,64 @@ pub struct Session {
     cipher: u8,
     /// An order to move to another cell that has not been carried out yet.
     moving: Option<Move>,
+    /// Measurements for event A3.
+    meas: Measuring,
 }
+
+/// What the cells measure, for event A3.
+#[derive(Clone, Copy, Debug, Default)]
+struct Measuring {
+    /// The serving cell's level, filtered, in quarter decibels.
+    serving: Option<i32>,
+    /// The best other cell, and its level.
+    neighbour: Option<(Pci, i32)>,
+    /// From this slot, the neighbour is looked for again among all cells.
+    search_at: u64,
+    /// Since when the neighbour has been better by enough.
+    since: Option<u64>,
+    /// When it was last reported.
+    reported: Option<u64>,
+    /// Measurements taken of each, since the start or a change of neighbour.
+    counts: (u8, u8),
+    /// The search for a neighbour among all cells, a part at each turn: the
+    /// part it is at, and the best cell so far.
+    search: (u16, Option<Heard>),
+}
+
+/// Secondary signals of all cells, to find and measure neighbours: made by
+/// the compiler, so they are in flash and take no memory.
+static SSS: Sss = Sss::new();
+
+/// Cells are measured in every so many frames: 40 ms. The serving cell in
+/// slot 0, where its block is; the other in slot 5, where the block of a cell
+/// set half a frame apart is, as the cells here are.
+const MEASURE_FRAMES: u64 = 4;
+/// Slots between looks among all cells for the best neighbour.
+const SEARCH_EVERY: u64 = 1_000;
+
+/// Cells looked at in each turn of a search: 8 turns for all, 320 ms.
+const SEARCH_PART: u16 = 126;
+/// Slots before a report is sent again while the neighbour stays better.
+const REPORT_AGAIN: u64 = 1_000;
+
+/// Measurements of each cell before event A3 is looked at: 320 ms, enough
+/// for the filter to settle, also after arriving in a cell.
+const SETTLE: u8 = 8;
+
+/// Layer 3 filter of TS 38.331, with a quarter of each new measurement
+/// (factor 8 at one every 40 ms, about 160 ms). The default factor 4 takes
+/// half; with this phone's measurements that made a phone between two cells
+/// go back and forth.
+///
+/// A single measurement counts for at most 3 dB either way: one that missed
+/// the signal (a slot fetched late) reads tens of decibels low and would
+/// otherwise move the filter far enough to start a handover by itself.
+fn filtered(old: Option<i32>, new: i32) -> i32 {
+    old.map_or(new, |old| old + (new - old).clamp(-JUMP, JUMP) / 4)
+}
+
+/// The most one measurement moves before filtering, in quarter decibels.
+const JUMP: i32 = 12;
 
 impl Session {
     /// Goes on after [`Outcome::Connected`](super::Outcome::Connected) with
@@ -177,12 +268,18 @@ impl Session {
                 shortest.unwrap_or(NOTICE).clamp(NOTICE, NOTICE_MOST)
             },
             said: 0,
+            asked: 0,
+            heard: 0,
+            power: 0,
+            headroom: None,
+            told: 0,
             spent: [(0, [0; 7]); 3],
             permitted: false,
             filling: 0,
             chain: None,
             cipher: 0,
             moving: None,
+            meas: Measuring::default(),
         })
     }
 
@@ -211,8 +308,14 @@ impl Session {
     /// much earlier to send, as [`Outcome::Connected`](super::Outcome::Connected) has it.
     pub fn arrived(&mut self, link: &Link<'_>, advance: u16) {
         self.advance = link.access.advance as i64 + STEP * advance as i64;
-        // Slots are counted anew there.
+        // Slots are counted anew there, so is the time since the cell last
+        // called: the old cell's slot numbers would make it look long gone.
         self.said = 0;
+        (self.heard, self.asked) = (0, 0);
+        // What was measured belongs to the old cell's time and grid: the old
+        // serving cell is the neighbour now, in another slot. Start over, so
+        // that no report goes out on mixed figures and sends the phone back.
+        self.meas = Measuring::default();
     }
 
     /// Gets everything ready for another cell (TS 38.331, section 5.3.5.5.2):
@@ -288,15 +391,41 @@ impl Session {
         let mut calls = [None; CALLS];
         let recorded = receiver.record(radio, link, n)?;
         let mut times = [radio.now().0; 7];
+        let behind = times[0] as i64 - receiver.pace.slot(n + 1, 0).0 as i64;
+        tally::trace(b'S', n as u32, receiver.pace.slot(n, 0).0);
+        tally::trace(b'B', recorded as u32, times[0]);
+        tally::behind(behind);
+        tally::count(Count::Slots);
+        if behind > 2 * receiver.pace.wave().slot() as i64 {
+            tally::count(Count::Behind);
+        }
         (self.permitted, self.filling) = (false, 0);
         if recorded {
             calls = self.hear(receiver, link, n);
+            self.measure(radio, receiver, link, n)?;
         }
+        // The power the cell asked for holds from the next burst on.
+        self.headroom = radio.power(self.power);
         times[1] = radio.now().0;
-        if calls.iter().any(Option::is_some) {
-            receiver.fetch(radio)?;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'H', calls.iter().flatten().count() as u32, times[1]);
+        }
+        // A block that was read before is only answered again: nothing of
+        // it has to be fetched, which is most of what a block costs.
+        let received = self.received;
+        let unread = move |a: &Assignment| received[a.process as usize] != Some((a.new_data, true));
+        // Only as far as the blocks go: samples take time to get, and symbols
+        // to make of them.
+        let spans = |c: &(Region, Assignment)| link.access.downlink[c.1.place.time as usize];
+        let end =
+            calls.iter().flatten().filter(|c| unread(&c.1)).map(|c| spans(c).map_or(14, |s| s.start + s.symbols)).max();
+        if let Some(end) = end {
+            receiver.fetch_until(radio, end)?;
         }
         times[2] = radio.now().0;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'F', 0, times[2]);
+        }
         // Blocks whose answer is due next go first, then what has to leave.
         // The other blocks have time, if the cell gives it. Reading messages
         // may take a while, when keys have to be made, and comes last.
@@ -311,10 +440,13 @@ impl Session {
             }
         }
         times[3] = radio.now().0;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'D', 0, times[3]);
+        }
         // That needs the memory of the recording, so what is still to be read
         // has to be taken out of it before.
-        if let Some((region, _)) = calls.iter().flatten().find(|c| !due(&c.1)) {
-            receiver.load_data(region);
+        if let Some((region, _)) = calls.iter().flatten().find(|c| !due(&c.1) && unread(&c.1)) {
+            receiver.load_data(region, end.unwrap_or(14));
         }
         // After a start, or if the notice has changed, there may be more than
         // one slot to decide, or none.
@@ -323,23 +455,167 @@ impl Session {
             self.say(radio, receiver, link, m)?;
             self.said = m;
         }
+        // If the phone is behind, as after blocks that took long to read, the
+        // slots that come up next cannot wait for it to catch up: what is
+        // planned for them goes now. First those that reading the blocks of
+        // this slot would make late, up to the one their own answers are for.
+        let waiting = |c: &&(Region, Assignment)| !due(&c.1) && unread(&c.1);
+        let blocks_left = calls.iter().flatten().filter(waiting).count() as i64;
+        let answered = calls.iter().flatten().filter(|c| !due(&c.1)).map(|c| n + c.1.delay as u64).min();
+        let wave = receiver.pace.wave();
+        let margin = samples_in(wave, LAST_CALL_US) + blocks_left * samples_in(wave, BLOCK_TIME_US);
+        self.hurry(radio, receiver, link, n, answered.unwrap_or(u64::MAX), margin)?;
+        tally::state(self.advance, self.asked as u32);
+        if self.heard == 0 || calls.iter().any(Option::is_some) || self.permitted {
+            self.heard = n;
+        }
+        if self.asked >= ASKS || n.saturating_sub(self.heard) > QUIET {
+            (self.asked, self.heard) = (0, n);
+            tally::count(Count::Lost);
+            happened(Event::Lost);
+        }
         times[4] = radio.now().0;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'A', 0, times[4]);
+        }
         for (call, block) in calls.iter().zip(&mut blocks) {
             if let Some((region, a)) = call.as_ref().filter(|c| !due(&c.1)) {
                 *block = self.take(receiver, link, n, region, a);
             }
         }
+        let margin = samples_in(receiver.pace.wave(), LAST_CALL_US);
+        self.hurry(radio, receiver, link, n, u64::MAX, margin)?;
         times[5] = radio.now().0;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'T', 0, times[5]);
+        }
         blocks.iter().flatten().for_each(|block| self.read(block.bytes(), happened));
         times[6] = radio.now().0;
+        if calls.iter().any(Option::is_some) || self.permitted {
+            tally::trace(b'R', 0, times[6]);
+        }
         let kind = if calls.iter().any(Option::is_some) { 2 } else { self.permitted as usize };
         let (count, spent) = &mut self.spent[kind];
         *count += 1;
         let took = |i: usize| (times[i + 1] - times[i]) as u32;
-        for (spent, took) in spent.iter_mut().zip([took(0), took(1), took(2), took(3), self.filling, took(4), took(5)]) {
+        (0..6).for_each(|i| tally::step(i, took(i)));
+        tally::slot(kind, core::array::from_fn(took));
+        for (spent, took) in spent.iter_mut().zip([took(0), took(1), took(2), took(3), self.filling, took(4), took(5)])
+        {
             *spent += took;
         }
         Ok(())
+    }
+
+    /// Measures the serving cell and a neighbour in slot `n` if it is time,
+    /// and reports the neighbour when it is better by event A3's margin for
+    /// long enough (TS 38.331, sections 5.5.3 and 5.5.4.4).
+    fn measure<R: Radio>(
+        &mut self,
+        radio: &mut R,
+        receiver: &mut Receiver,
+        link: &Link<'_>,
+        n: u64,
+    ) -> Result<(), R::Error> {
+        let Some(a3) = self.settings.a3 else { return Ok(()) };
+        let (frame, number) = (n / 10, n % 10);
+        if frame % MEASURE_FRAMES != 0 || !matches!(number, 0 | 5) {
+            return Ok(());
+        }
+        let serving = link.region.pci();
+        let m = &mut self.meas;
+        if number == 0 {
+            let heard = receiver.sync_power(radio, link.region, &SSS, Among::Cell(serving))?;
+            if let Some(Heard { level, .. }) = heard.filter(Heard::heard) {
+                m.serving = Some(filtered(m.serving, level));
+                m.counts.0 = m.counts.0.saturating_add(1);
+                tally::raw(true, level);
+            }
+        } else {
+            let known = m.neighbour.map(|(pci, _)| pci).filter(|_| n < m.search_at);
+            let heard = match known {
+                Some(pci) => match receiver.sync_power(radio, link.region, &SSS, Among::Cell(pci))? {
+                    // Not heard this time: the filter keeps what it had.
+                    Some(h) if !h.heard() => return Ok(()),
+                    heard => heard,
+                },
+                None => {
+                    // One part now; the cell found is the best of all parts.
+                    let (part, best) = m.search;
+                    let first = part * SEARCH_PART;
+                    let among = Among::Cells(first..(first + SEARCH_PART).min(1008), Some(serving));
+                    let here = receiver.sync_power(radio, link.region, &SSS, among)?;
+                    let best = [best, here].into_iter().flatten().max_by_key(|h| h.share);
+                    if first + SEARCH_PART < 1008 {
+                        m.search = (part + 1, best);
+                        return Ok(());
+                    }
+                    (m.search, m.search_at) = ((0, None), n + SEARCH_EVERY);
+                    best.filter(Heard::found)
+                }
+            };
+            match heard {
+                Some(Heard { pci, level, .. }) => {
+                    tally::raw(false, level);
+                    let old = m.neighbour.filter(|(p, _)| *p == pci).map(|(_, l)| l);
+                    m.counts.1 = if old.is_some() { m.counts.1.saturating_add(1) } else { 1 };
+                    m.neighbour = Some((pci, filtered(old, level)));
+                }
+                None => (m.neighbour, m.counts.1) = (None, 0),
+            }
+        }
+        tally::measured(m.serving, m.neighbour.map(|(p, l)| (p.get(), l)));
+        let (Some(level), Some((pci, other))) = (m.serving, m.neighbour) else { return Ok(()) };
+        if m.counts.0 < SETTLE || m.counts.1 < SETTLE {
+            return Ok(());
+        }
+        // Half decibels in the settings, quarters here.
+        let margin = 2 * (i32::from(a3.offset) + i32::from(a3.hysteresis));
+        if other - level <= margin {
+            (m.since, m.reported) = (None, None);
+            return Ok(());
+        }
+        let since = *m.since.get_or_insert(n);
+        let due = m.reported.is_none_or(|at| n - at >= REPORT_AGAIN);
+        if n - since < u64::from(a3.time_ms) || !due {
+            return Ok(());
+        }
+        m.reported = Some(n);
+        // The report's scale (TS 38.133) is absolute; this receiver's is not.
+        // The serving cell goes in the middle and the neighbour by its
+        // difference, which is what the cell compares.
+        let at = |q: i32| (60 + q / 4).clamp(0, 127) as u8;
+        let report = rrc::measurement_report(
+            a3.meas_id,
+            Measured { pci: serving.get(), rsrp: at(0) },
+            &[Measured { pci: pci.get(), rsrp: at(other - level) }],
+        );
+        self.tell(&report);
+        tally::reported(other - level);
+        Ok(())
+    }
+
+    /// Decides the bursts of the slots after `n` that start in less than
+    /// `margin` samples, in order, but none from slot `end` on.
+    fn hurry<R: Radio>(
+        &mut self,
+        radio: &mut R,
+        receiver: &mut Receiver,
+        link: &Link<'_>,
+        n: u64,
+        end: u64,
+        margin: i64,
+    ) -> Result<(), R::Error> {
+        loop {
+            let m = (self.said + 1).max(n + 1);
+            let left = receiver.pace.slot(m, 0).0 as i64 - radio.now().0 as i64;
+            if m >= end || left >= margin {
+                return Ok(());
+            }
+            tally::count(Count::Hurried);
+            self.say(radio, receiver, link, m)?;
+            self.said = m;
+        }
     }
 
     /// Looks for calls to this phone in the recorded slot `n`. Plans what it
@@ -374,9 +650,17 @@ impl Session {
         calls.map(|call| {
             let (region, bits, element) = call?;
             if let Some(p) = Permission::parse(&bits) {
+                tally::count(Count::Granted);
+                self.asked = 0;
+                // Commands add up (TS 38.213, section 7.1.1), within what a
+                // radio can do.
+                self.power = (self.power + p.power as i16).clamp(-40, 40);
+                tally::command(p.power);
                 if let Some((span, delay)) = link.access.uplink[p.time] {
                     self.plans[(n + delay as u64) as usize % AHEAD].grant = Some((p, span));
                     self.permitted = true;
+                } else {
+                    tally::count(Count::GrantNoTime);
                 }
                 return None;
             }
@@ -394,21 +678,39 @@ impl Session {
         a: &Assignment,
     ) -> Option<Message> {
         let known = self.received[a.process as usize] == Some((a.new_data, true));
+        tally::count(Count::Assigned);
         let mut good = known;
         let mut new = None;
         if !known {
             let span = link.access.downlink[a.place.time as usize];
             let transfer = Transfer::Own(self.rnti, a.process, a.new_data);
-            new = span.and_then(|span| receiver.block(a.place, span, n, region, self.rnti, receiver.pace.tuning(), transfer));
+            new = span
+                .and_then(|span| receiver.block(a.place, span, n, region, self.rnti, receiver.pace.tuning(), transfer));
             good = new.is_some();
             self.received[a.process as usize] = Some((a.new_data, good));
+        }
+        tally::count(if known {
+            Count::Repeated
+        } else if good {
+            Count::Good
+        } else {
+            Count::Bad
+        });
+        tally::count(Count::Answers);
+        if n + a.delay as u64 <= self.said {
+            tally::count(Count::AnswersTooLate);
         }
         let plan = &mut self.plans[(n + a.delay as u64) as usize % AHEAD];
         if plan.count < 2 {
             plan.answers[plan.count] = good;
             plan.count += 1;
+        } else {
+            tally::count(Count::AnswersOver);
         }
-        plan.resource = a.resource % 8;
+        // TS 38.213, section 9.2.3: among the resources of a connection, of
+        // which there are no more than eight in a set, the message names the
+        // one. Where the message was found counts only before there is one.
+        plan.resource = a.indicator;
         new
     }
 
@@ -517,19 +819,51 @@ impl Session {
     }
 
     /// Sends what is planned for slot `n`.
-    fn say<R: Radio>(&mut self, radio: &mut R, receiver: &mut Receiver, link: &Link<'_>, n: u64) -> Result<(), R::Error> {
+    fn say<R: Radio>(
+        &mut self,
+        radio: &mut R,
+        receiver: &mut Receiver,
+        link: &Link<'_>,
+        n: u64,
+    ) -> Result<(), R::Error> {
+        let plan = &self.plans[n as usize % AHEAD];
+        if plan.count == 0 && plan.grant.is_none() && self.settings.request_at(n).is_none() {
+            return self.say_one(radio, receiver, link, n);
+        }
+        // For the trace: what there is to send, and whether it was too late.
+        let what = plan.count as u32 | (plan.grant.is_some() as u32) << 2;
+        let late = tally::get(Count::SentLate) + tally::get(Count::MadeLate);
+        tally::trace(b'Y', n as u32, radio.now().0);
+        let done = self.say_one(radio, receiver, link, n);
+        let late = tally::get(Count::SentLate) + tally::get(Count::MadeLate) != late;
+        tally::trace(b'y', what | (late as u32) << 3, radio.now().0);
+        done
+    }
+
+    fn say_one<R: Radio>(
+        &mut self,
+        radio: &mut R,
+        receiver: &mut Receiver,
+        link: &Link<'_>,
+        n: u64,
+    ) -> Result<(), R::Error> {
         let plan = core::mem::take(&mut self.plans[n as usize % AHEAD]);
         let number = (n % 10) as usize;
         let answers = &plan.answers[..plan.count];
         if let Some((permission, span)) = plan.grant {
             let version = Redundancy::new(permission.version).unwrap_or(Redundancy::FIRST);
-            let grant = Grant::new(permission.blocks, span, permission.rate, version);
-            let Some(grant) = grant else { return Ok(()) };
+            let grant = Grant::new(permission.blocks, link.access.blocks, span, permission.rate, version);
+            let Some(grant) = grant else {
+                tally::count(Count::GrantBad);
+                return Ok(());
+            };
+            tally::count(Count::Blocks);
+            tally::add(Count::AnswersInBlock, answers.len() as u32);
             let before = radio.now().0;
             let i = self.fill(&permission, grant.bytes(), n);
             self.filling += (radio.now().0 - before) as u32;
             let symbols = span.start..span.start + span.symbols;
-            let samples = start(symbols.start)..if symbols.end == 14 { SLOT } else { start(symbols.end) };
+            let samples = slot_samples(receiver.pace.wave(), symbols.start..symbols.end);
             let at = receiver.pace.slot(n, samples.start as i64 - self.advance);
             let tuning = receiver.pace.tuning();
             let sender = Sender { rnti: self.rnti, pci: link.region.pci(), dmrs_position: link.region.dmrs_position };
@@ -546,28 +880,46 @@ impl Session {
         let waiting = self.waiting(n) > 0 && self.plans.iter().all(|p| p.grant.is_none());
         let request = if waiting { self.settings.request_at(n) } else { None };
         if link.access.turns.downlink_symbols(n) > 0 {
+            tally::add(Count::AnswersDownlink, answers.len() as u32);
+            return Ok(());
+        }
+        let place = if answers.is_empty() { None } else { self.settings.answer_at(plan.resource) };
+        if place.is_none() && request.is_none() {
+            // Nothing to send: most slots. The memory is left as it is.
+            tally::add(Count::AnswersNoPlace, answers.len() as u32);
             return Ok(());
         }
         crate::phy::silence(&mut receiver.recording.0);
         let mut modulator = Modulator::new(&mut receiver.recording.0, receiver.pace.tuning());
-        let place = if answers.is_empty() { None } else { self.settings.answer_at(plan.resource) };
-        let overlap = place.zip(request).is_some_and(|(a, r)| {
-            a.start < r.start + r.symbols && r.start < a.start + a.symbols
-        });
+        let overlap =
+            place.zip(request).is_some_and(|(a, r)| a.start < r.start + r.symbols && r.start < a.start + a.symbols);
         let mut used: Option<core::ops::Range<usize>> = None;
         let mut note = |r: core::ops::Range<usize>| {
             used = Some(used.take().map_or(r.clone(), |u| u.start.min(r.start)..u.end.max(r.end)));
         };
+        if request.is_some() {
+            self.asked += 1;
+        }
         if let Some(place) = place {
+            tally::add(Count::AnswersAlone, answers.len() as u32);
             note(place.write(number, Report { answers, request: overlap }, &mut modulator));
+        } else {
+            tally::add(Count::AnswersNoPlace, answers.len() as u32);
         }
         if let Some(place) = request.filter(|_| !overlap) {
+            tally::count(Count::Requests);
             note(place.write(number, Report { answers: &[], request: true }, &mut modulator));
         }
-        match used {
-            Some(symbols) => self.send_symbols(radio, receiver, n, symbols),
-            None => Ok(()),
+        let Some(symbols) = used else { return Ok(()) };
+        let late = tally::get(Count::SentLate);
+        self.send_symbols(radio, receiver, n, symbols)?;
+        if tally::get(Count::SentLate) != late {
+            tally::count(if answers.is_empty() { Count::LateRequests } else { Count::LateAnswers });
+            if !answers.is_empty() {
+                tally::trigger();
+            }
         }
+        Ok(())
     }
 
     fn send_symbols<R: Radio>(
@@ -577,7 +929,7 @@ impl Session {
         n: u64,
         symbols: core::ops::Range<usize>,
     ) -> Result<(), R::Error> {
-        let samples = start(symbols.start)..if symbols.end == 14 { SLOT } else { start(symbols.end) };
+        let samples = slot_samples(receiver.pace.wave(), symbols.start..symbols.end);
         radio.transmit(receiver.pace.slot(n, samples.start as i64 - self.advance), &receiver.recording.0[samples])
     }
 
@@ -604,18 +956,27 @@ impl Session {
         while self.control.link.next(n, block.room(), &mut part) {
             block.message(CONTROL, &part);
         }
+        let mut data = None;
         if let (Some(pipe), Some(d)) = (&mut self.data, self.settings.data) {
             while pipe.link.next(n, block.room(), &mut part) {
                 block.message(d.channel, &part);
             }
-            let rest = pipe.link.waiting(n);
-            if rest > 0 {
-                block.waiting(left.1, rest);
-            }
+            data = Some(pipe.link.waiting(n));
         }
-        let rest = self.control.link.waiting(n);
-        if rest > 0 {
-            block.waiting(0, rest);
+        // One report of what still waits, where there is room for it: of the
+        // control channel if anything waits there, else of the data, and that
+        // also when nothing does. A cell that is never told that nothing
+        // waits any more goes on giving permissions that come back empty.
+        match (self.control.link.waiting(n), data) {
+            (0, Some(rest)) => block.waiting(left.1, rest),
+            (0, None) => {}
+            (rest, _) => block.waiting(0, rest),
+        }
+        // What is left of the power, five times a second and whenever it
+        // changed: the cell only asks for more or less once it knows.
+        if let Some(left) = self.headroom.filter(|_| n >= self.told + REPORT) {
+            block.headroom(left);
+            self.told = n;
         }
         block.finish();
         i

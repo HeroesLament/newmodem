@@ -63,8 +63,11 @@ fn main() -> ExitCode {
         return finish(sib1(station, listen, offset, centre_hz, file.first().copied(), then, None));
     }
     match args[..] {
-        ["ping", station, listen, offset, centre, card, address, ref storm @ ..] if storm.len() != 1 && storm.len() < 3 => {
-            let (Ok(offset), Ok(centre_hz), Ok(address)) = (offset.parse(), centre.parse(), address.parse::<Ipv4Addr>())
+        ["ping", station, listen, offset, centre, card, address, ref storm @ ..]
+            if storm.len() != 1 && storm.len() < 3 =>
+        {
+            let (Ok(offset), Ok(centre_hz), Ok(address)) =
+                (offset.parse(), centre.parse(), address.parse::<Ipv4Addr>())
             else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -86,7 +89,8 @@ fn main() -> ExitCode {
             return finish(sib1(station, listen, offset, centre_hz, None, Then::Ping(sim, address.octets()), storm));
         }
         ["move", station, listen, other, other_listen, offset, centre, card, address, control] => {
-            let (Ok(offset), Ok(centre_hz), Ok(address)) = (offset.parse(), centre.parse(), address.parse::<Ipv4Addr>())
+            let (Ok(offset), Ok(centre_hz), Ok(address)) =
+                (offset.parse(), centre.parse(), address.parse::<Ipv4Addr>())
             else {
                 eprintln!("{USAGE}");
                 return ExitCode::from(2);
@@ -225,6 +229,7 @@ fn sib1(
     let back = trial::run(&mut connected, there, 10_000, &mut |time, news| match news {
         News::Back(i, took) => println!("{time:5} ms  ping {i} came back after {took} ms"),
         News::Event(event) => println!("{time:5} ms  {event:?}"),
+        News::Tick => {}
     });
     match back {
         Ok(back) => {
@@ -296,9 +301,12 @@ fn move_over(stations: [&str; 4], carrier: Carrier, sim: Sim, there: [u8; 4], co
             let address = connected.cell_address();
             let now = connected.radio().now();
             connected.radio().move_over(now);
-            let answer = ask(control, &format!(
-                r#"{{"cmd":"trigger_handover","serving_pci":1,"rnti":{address},"target_pci":2,"plmn":"99970","tac":1}}"#
-            ));
+            let answer = ask(
+                control,
+                &format!(
+                    r#"{{"cmd":"trigger_handover","serving_pci":1,"rnti":{address},"target_pci":2,"plmn":"99970","tac":1}}"#
+                ),
+            );
             println!("{time:5} ms  moved; the base station says {answer:?}");
         }
         if (time - online) % PAUSE == PAUSE - 1 && connected.send(&net::ping(here, there, number)) {
@@ -306,7 +314,13 @@ fn move_over(stations: [&str; 4], carrier: Carrier, sim: Sim, there: [u8; 4], co
             number += 1;
         }
     }
-    println!("{} pings sent; {} came back before the move, {} after, on address {:#06x}", number, back[0], back[1], connected.cell_address());
+    println!(
+        "{} pings sent; {} came back before the move, {} after, on address {:#06x}",
+        number,
+        back[0],
+        back[1],
+        connected.cell_address()
+    );
     connected.linger(20).map(|()| back[1] > 0).or_else(failed)
 }
 
@@ -534,7 +548,8 @@ fn board(port: &str, card: &[u8], command: &[&str]) -> io::Result<()> {
     let mut to_board = from_board.try_clone()?;
     let mut card_to_board = from_board.try_clone()?;
     set_up(port)?;
-    let mut child = Command::new(command[0]).args(&command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+    let mut child =
+        Command::new(command[0]).args(&command[1..]).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let (Some(mut to_radio), Some(mut from_radio)) = (child.stdin.take(), child.stdout.take()) else {
         return Err(io::Error::other("no pipes"));
     };

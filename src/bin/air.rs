@@ -115,14 +115,14 @@ fn ring(capture: &str, offset: i16, centre_hz: u32, file: &str) -> io::Result<bo
     let part = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]);
     let samples: Vec<Sample> = bytes.chunks_exact(4).map(|b| Sample::new(part(b), part(&b[2..]))).collect();
     let mut search = Box::new(Search::new(offset));
-    let Some((first, cell)) = samples.chunks_exact(FRAME).enumerate().find_map(|(i, f)| {
-        Some((i, search.in_recording(&f[..2 * SLOT])?))
-    }) else {
+    let Some((first, cell)) =
+        samples.chunks_exact(FRAME).enumerate().find_map(|(i, f)| Some((i, search.in_recording(&f[..2 * SLOT])?)))
+    else {
         return Ok(false);
     };
     println!("frame {first} of the capture: {cell:?}");
     let Some(region) = Region::new(&cell, offset) else { return Ok(false) };
-    let tuning = Tuning { centre_hz, offset_hz: 0 };
+    let tuning = Tuning::new(centre_hz, 0);
     let mut receiver = Box::new(Receiver::new());
     let found = (0..samples.len() / SLOT - 1).find(|&slot| {
         let recording = samples[slot * SLOT..][..RECORDING].try_into().expect("a slot");
@@ -148,7 +148,7 @@ fn frames(capture: &str, offset: i16, centre_hz: u32, file: &str) -> io::Result<
     let samples = load(capture)?;
     let mut search = Box::new(Search::new(offset));
     let mut receiver = Box::new(Receiver::new());
-    let tuning = Tuning { centre_hz, offset_hz: 0 };
+    let tuning = Tuning::new(centre_hz, 0);
     // Whole pairs of frames with a block and SIB1.
     let pair = samples.chunks_exact(FRAME).enumerate().find_map(|(i, frame)| {
         let cell = search.in_recording(&frame[..2 * SLOT])?;
@@ -248,7 +248,10 @@ impl Board {
         let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes"));
         let length = word(13) as usize;
         if length != count {
-            return Err(io::Error::other(format!("the board recorded {length} samples instead of {count}, state {:#010x}", word(9))));
+            return Err(io::Error::other(format!(
+                "the board recorded {length} samples instead of {count}, state {:#010x}",
+                word(9)
+            )));
         }
         let mut bytes = vec![0; 4 * length];
         self.0.read_exact(&mut bytes)?;
@@ -355,10 +358,8 @@ fn offsets(offset: i16, centre_hz: u32, files: &[&str]) -> io::Result<bool> {
         let less = |v: i16, mean: f64| (v as f64 - mean).clamp(-32_768.0, 32_767.0) as i16;
         let x: Vec<Sample> = whole.samples.iter().map(|s| Sample::new(less(s.re, re), less(s.im, im))).collect();
         // Each block tells the offset roughly.
-        let rough: Vec<i32> = x
-            .chunks(SLOT + SLOT / 2)
-            .filter_map(|x| Some(search.in_recording(x)?.frequency_offset_hz))
-            .collect();
+        let rough: Vec<i32> =
+            x.chunks(SLOT + SLOT / 2).filter_map(|x| Some(search.in_recording(x)?.frequency_offset_hz)).collect();
         if rough.is_empty() {
             continue;
         }
@@ -401,7 +402,8 @@ fn load(file: &str) -> io::Result<Vec<Sample>> {
 
 fn convert(from: &str, to: &str) -> io::Result<bool> {
     let samples = load(from)?;
-    let parts = samples.chunks_exact(LONGEST).flat_map(|x| Recording { at: 0, gain: 0, samples: x.to_vec() }.converted(0.0));
+    let parts =
+        samples.chunks_exact(LONGEST).flat_map(|x| Recording { at: 0, gain: 0, samples: x.to_vec() }.converted(0.0));
     std::fs::write(to, parts.flat_map(|s| [s.re, s.im]).flat_map(i16::to_le_bytes).collect::<Vec<u8>>())?;
     Ok(true)
 }
@@ -415,12 +417,14 @@ fn storm(quiet: &str, slot: &str, frame: &str, offset: i16, centre_hz: u32) -> i
     slot.resize(RECORDING, Sample::ZERO);
     let Some(cell) = Search::new(offset).in_recording(&load(frame)?) else { return Ok(false) };
     let Some(region) = Region::new(&cell, offset) else { return Ok(false) };
-    let rms = |x: &[Sample]| (x.iter().map(|s| (s.re as f64).hypot(s.im as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt();
+    let rms = |x: &[Sample]| {
+        (x.iter().map(|s| (s.re as f64).hypot(s.im as f64).powi(2)).sum::<f64>() / x.len() as f64).sqrt()
+    };
     let mut levels: Vec<f64> = quiet.iter().flat_map(|q| q.chunks(512).map(rms)).collect();
     levels.sort_by(f64::total_cmp);
     let noise = levels[levels.len() / 4];
     let own = rms(&slot);
-    let tuning = Tuning { centre_hz, offset_hz: 0 };
+    let tuning = Tuning::new(centre_hz, 0);
     println!("quiet moments {noise:.0}, {} recordings", quiet.len());
     for db in [20, 15, 12, 10, 8, 6, 4, 2, 0] {
         let gain = noise / own * 10f64.powf(db as f64 / 20.0);
@@ -505,7 +509,7 @@ const SPARE: usize = 16;
 
 /// Reads SIB1 in a recording of slot 1. Tries frequencies around `hz`.
 fn read_slot(receiver: &mut Receiver, r: &Recording, region: &Region, centre_hz: u32, hz: f64) -> Option<Sib1> {
-    let tuning = Tuning { centre_hz, offset_hz: 0 };
+    let tuning = Tuning::new(centre_hz, 0);
     for step in 0..17 {
         let hz = hz + ((step + 1) / 2 * 100) as f64 * if step % 2 == 0 { 1.0 } else { -1.0 };
         let x = r.converted(hz);
@@ -526,7 +530,13 @@ fn listen(port: &str, offset: i16, centre_hz: u32, gain: u8, tries: u32, file: O
     let mut receiver = Box::new(Receiver::new());
     let mut saved = 0;
     let mut save = |r: &Recording| match file {
-        Some(f) => std::fs::write(format!("{f}{}", { saved += 1; saved }), r.samples.iter().flat_map(|s| [s.re, s.im]).flat_map(i16::to_le_bytes).collect::<Vec<u8>>()),
+        Some(f) => std::fs::write(
+            format!("{f}{}", {
+                saved += 1;
+                saved
+            }),
+            r.samples.iter().flat_map(|s| [s.re, s.im]).flat_map(i16::to_le_bytes).collect::<Vec<u8>>(),
+        ),
         None => Ok(()),
     };
     // The crystals disagree by up to 60 kHz; the search takes 5.
@@ -559,7 +569,12 @@ fn listen(port: &str, offset: i16, centre_hz: u32, gain: u8, tries: u32, file: O
             continue;
         }
         if let Some(message) = read_slot(&mut receiver, &r, &region, centre_hz, hz) {
-            println!("   SIB1: network {}, tracking area {:?}, gNB {}", message.plmn, message.tracking_area, message.cell >> 14);
+            println!(
+                "   SIB1: network {}, tracking area {:?}, gNB {}",
+                message.plmn,
+                message.tracking_area,
+                message.cell >> 14
+            );
             return Ok(true);
         }
         println!("   no SIB1");

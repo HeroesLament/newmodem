@@ -85,7 +85,11 @@ impl<'a> Builder<'a> {
     pub fn room(&self) -> usize {
         let left = self.block.len() - self.used;
         // One byte for the channel, and one or two for the length.
-        if left > 257 { left - 3 } else { left.saturating_sub(2) }
+        if left > 257 {
+            left - 3
+        } else {
+            left.saturating_sub(2)
+        }
     }
 
     /// Says which phone this is, to a cell that it called without a
@@ -114,12 +118,23 @@ impl<'a> Builder<'a> {
     pub fn waiting(&mut self, group: u8, bytes: usize) {
         // TS 38.321, table 6.1.3.1-1: the first level that is enough.
         const LEVELS: [u32; 31] = [
-            0, 10, 14, 20, 28, 38, 53, 74, 102, 142, 198, 276, 384, 535, 745, 1038, 1446, 2014, 2806, 3909, 5446,
-            7587, 10570, 14726, 20516, 28581, 39818, 55474, 77284, 107669, 150000,
+            0, 10, 14, 20, 28, 38, 53, 74, 102, 142, 198, 276, 384, 535, 745, 1038, 1446, 2014, 2806, 3909, 5446, 7587,
+            10570, 14726, 20516, 28581, 39818, 55474, 77284, 107669, 150000,
         ];
         let level = LEVELS.iter().position(|&l| bytes <= l as usize).unwrap_or(31) as u8;
         if self.block.len() - self.used >= 2 {
             self.put(&[61, group << 5 | level]);
+        }
+    }
+
+    /// Tells how many decibels the phone has left up to its strongest, if
+    /// there is room (TS 38.321, section 6.1.3.8; TS 38.133, tables 10.1.17.1-1
+    /// and 10.1.18.1-1). The strongest is given as 23 dBm, the most of a
+    /// phone of the usual class.
+    pub fn headroom(&mut self, decibels: i8) {
+        let left = (decibels as i16 + 33).clamp(0, 55) as u8;
+        if self.block.len() - self.used >= 3 {
+            self.put(&[57, left, 53]);
         }
     }
 
@@ -211,7 +226,8 @@ mod tests {
     fn takes_blocks_apart() {
         let block = [62, 1, 2, 3, 4, 5, 6, 0x40, 0, 2, 0xaa, 0xbb, 61, 33, 1, 1, 7, 63, 0, 0];
         let parts: Vec<Part> = parts(&block).collect();
-        let want = [Part::Contention([1, 2, 3, 4, 5, 6]), Part::Common(&[0xaa, 0xbb]), Part::Advance(2), Part::Other(1, &[7])];
+        let want =
+            [Part::Contention([1, 2, 3, 4, 5, 6]), Part::Common(&[0xaa, 0xbb]), Part::Advance(2), Part::Other(1, &[7])];
         assert_eq!(parts, want);
     }
 }

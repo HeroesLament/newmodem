@@ -7,7 +7,7 @@
 //! starts near zero, noise cannot make it go back and forth.
 
 use super::grid::Tuning;
-use super::SLOT;
+use super::Waveform;
 use crate::radio::SampleTime;
 
 /// The average may go this far before the radio is tuned again.
@@ -135,6 +135,8 @@ impl Followed {
 #[derive(Clone, Copy, Debug)]
 pub struct Pace {
     centre_hz: u32,
+    /// The signal the radio samples, which sets the length of a slot.
+    wave: Waveform,
     /// A slot, and when it started, in 256ths of a sample.
     slot: u64,
     start: i64,
@@ -148,9 +150,15 @@ impl Pace {
     /// For a cell whose `frame` starts at `start`, and which is `offset_hz`
     /// higher than the radio is tuned. `centre_hz` is its nominal frequency.
     pub const fn new(centre_hz: u32, frame: u16, start: i64, offset_hz: i32) -> Self {
+        Self::in_wave(centre_hz, frame, start, offset_hz, Waveform::NARROW)
+    }
+
+    /// [`new`](Self::new) for a radio that samples `wave`.
+    pub const fn in_wave(centre_hz: u32, frame: u16, start: i64, offset_hz: i32, wave: Waveform) -> Self {
         Self {
             centre_hz,
-            slot: 10 * frame as u64,
+            wave,
+            slot: wave.slots_per_frame() as u64 * frame as u64,
             start: start * 256,
             offset: offset_hz * 16,
             // The search is right to within 3 samples and 200 Hz.
@@ -161,7 +169,7 @@ impl Pace {
 
     /// Start of slot `n`, in 256ths of a sample.
     const fn exact(&self, n: u64) -> i64 {
-        let length = (n as i64 - self.slot as i64) * 256 * SLOT as i64;
+        let length = (n as i64 - self.slot as i64) * 256 * self.wave.slot() as i64;
         self.start + length - length / 16 * self.offset as i64 / self.centre_hz as i64
     }
 
@@ -172,7 +180,7 @@ impl Pace {
 
     /// The first slot that starts after `time`.
     pub fn after(&self, time: SampleTime) -> u64 {
-        let slots = (time.0 as i64 - (self.start >> 8)).div_euclid(SLOT as i64);
+        let slots = (time.0 as i64 - (self.start >> 8)).div_euclid(self.wave.slot() as i64);
         let mut n = (self.slot as i64 + slots).max(0) as u64;
         while self.slot(n, 0) <= time {
             n += 1;
@@ -180,9 +188,14 @@ impl Pace {
         n
     }
 
+    /// The signal the radio samples.
+    pub const fn wave(&self) -> Waveform {
+        self.wave
+    }
+
     /// For the receiver and the transmitter.
     pub const fn tuning(&self) -> Tuning {
-        Tuning { centre_hz: self.centre_hz, offset_hz: self.offset >> 4 }
+        Tuning { centre_hz: self.centre_hz, offset_hz: self.offset >> 4, wave: self.wave }
     }
 
     /// Takes in what a block in slot `n` told.
@@ -274,7 +287,8 @@ mod tests {
             let late = measured(pace.exact(n) as i32 - (n as i32 * 7_680 + 2) * 256, 1);
             pace.correct(n, &Miss { frequency: hz, late });
         }
-        let close = |pace: &Pace| pace.tuning().offset_hz.abs() < 30 && (pace.slot(5, 0).0 as i64 - 5 * 7_680 - 2).abs() <= 1;
+        let close =
+            |pace: &Pace| pace.tuning().offset_hz.abs() < 30 && (pace.slot(5, 0).0 as i64 - 5 * 7_680 - 2).abs() <= 1;
         assert!(close(&pace), "{pace:?}");
         pace.correct(5, &Miss { frequency: measured(16 * 900, 1_000), late: measured(12 * 256, 1) });
         assert!(close(&pace), "{pace:?}");

@@ -2,12 +2,13 @@
 //! TS 38.213 sections 10 and 13.
 
 use super::crc::crc24c;
-use super::grid::{descramble, signs, soft_shift, start_and_length, Row, Slot, WIDTH};
-use super::kernel::{self, Bytes};
 use super::gold::Gold;
+use super::grid::{descramble, signs, soft_shift, start_and_length, Row, Slot};
+use super::kernel::{self, Bytes};
 use super::pbch::{DmrsPosition, Spacing};
 use super::polar::Code;
 use super::search::Cell;
+use super::waveform::Waveform;
 use super::{parts, vectors, vectors_mut, Pci};
 use crate::radio::Sample;
 
@@ -39,6 +40,10 @@ pub struct Region {
     dealt: bool,
     /// First reference symbol of the data channel.
     pub(crate) dmrs_position: DmrsPosition,
+    /// First subcarrier of the cell's synchronisation block in the grid.
+    ssb: usize,
+    /// The signal the grid is made from.
+    pub(crate) wave: Waveform,
 }
 
 impl Region {
@@ -47,7 +52,13 @@ impl Region {
     /// `None` for the layouts that version 1 does not know: they do not fit a
     /// 5 MHz channel or need two looks in one slot.
     pub fn new(cell: &Cell, ssb_offset: i16) -> Option<Self> {
+        Self::in_wave(cell, ssb_offset, Waveform::NARROW)
+    }
+
+    /// [`new`](Self::new) for a grid made from `wave`.
+    pub fn in_wave(cell: &Cell, ssb_offset: i16, wave: Waveform) -> Option<Self> {
         let mib = &cell.broadcast.mib;
+        let width = wave.width();
         if mib.common_spacing != Spacing::Khz15 || mib.ssb_subcarrier_offset >= 24 {
             return None;
         }
@@ -64,10 +75,12 @@ impl Region {
             6 => 7,
             _ => return None,
         };
-        let block = WIDTH as i32 / 2 + ssb_offset as i32 - super::ssb::WIDTH as i32 / 2;
+        let block = width as i32 / 2 + ssb_offset as i32 - super::ssb::WIDTH as i32 / 2;
         let first = block - mib.ssb_subcarrier_offset as i32 - 12 * below as i32;
         let first = usize::try_from(first).ok()?;
-        (first % 12 == 0 && first + 12 * REGION_BLOCKS <= WIDTH).then_some(Self {
+        let ssb = usize::try_from(block).ok().filter(|b| b + super::ssb::WIDTH <= width)?;
+        (first % 12 == 0 && first + 12 * REGION_BLOCKS <= width).then_some(Self {
+            ssb,
             first,
             symbols,
             pci: cell.pci,
@@ -75,6 +88,7 @@ impl Region {
             channel: REGION_BLOCKS,
             dealt: true,
             dmrs_position: mib.dmrs_position,
+            wave,
         })
     }
 
@@ -85,7 +99,25 @@ impl Region {
 
     #[cfg(test)]
     pub(crate) fn for_tests(pci: Pci) -> Self {
-        Self { first: 12, symbols: 2, pci, slot: 0, channel: REGION_BLOCKS, dealt: true, dmrs_position: DmrsPosition::Symbol2 }
+        Self {
+            first: 12,
+            symbols: 2,
+            pci,
+            slot: 0,
+            channel: REGION_BLOCKS,
+            dealt: true,
+            dmrs_position: DmrsPosition::Symbol2,
+            ssb: 30,
+            wave: Waveform::NARROW,
+        }
+    }
+
+    /// The same region in a grid made from `wave`, with the cell's block
+    /// moved to stay in the middle.
+    #[cfg(test)]
+    pub(crate) fn in_wave_for_tests(self, wave: Waveform) -> Self {
+        let moved = (wave.width() - self.wave.width()) / 2;
+        Self { wave, first: self.first + moved, ssb: self.ssb + moved, ..self }
     }
 
     /// The region of one phone that has settings of its own: the lowest 24
@@ -93,7 +125,7 @@ impl Region {
     /// large one, and the whole
     /// channel for data.
     pub fn own(&self) -> Self {
-        Self { first: 0, symbols: 2, slot: 0, channel: super::grid::BLOCKS, dealt: false, ..*self }
+        Self { first: 0, symbols: 2, slot: 0, channel: self.wave.blocks(), dealt: false, ..*self }
     }
 
     /// First subcarrier of the region in the grid.
@@ -104,6 +136,11 @@ impl Region {
     /// Identity of the cell.
     pub(crate) fn pci(&self) -> Pci {
         self.pci
+    }
+
+    /// First subcarrier of the synchronisation block in the grid.
+    pub fn ssb(&self) -> usize {
+        self.ssb
     }
 
     /// Symbols the region takes at the start of a slot.
@@ -131,6 +168,9 @@ impl Region {
     ///
     /// # Panics
     /// If `bits` holds more than [`MESSAGE_MAX`].
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn each(
         &self,
         slot: &Slot,
@@ -242,6 +282,9 @@ impl Region {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     fn read(
         &self,
         slot: &Slot,
@@ -325,7 +368,9 @@ impl Pilots {
     /// the references of each group of blocks, as other groups may be empty.
     fn channel(&self, group_blocks: usize) -> Row {
         let mut row = Row::ZERO;
-        for (pilots, out) in self.0[..PILOTS].chunks_exact(3 * group_blocks).zip(row.0.chunks_exact_mut(12 * group_blocks)) {
+        for (pilots, out) in
+            self.0[..PILOTS].chunks_exact(3 * group_blocks).zip(row.0.chunks_exact_mut(12 * group_blocks))
+        {
             let (Some(&first), Some(&last)) = (pilots.first(), pilots.last()) else { continue };
             out[0] = first;
             let (lines, end) = out[1..].split_at_mut(4 * (pilots.len() - 1));
@@ -392,8 +437,12 @@ pub struct Assignment {
     pub new_data: bool,
     /// Which of 16 blocks in flight it is.
     pub process: u8,
-    /// Number of the resource for the answer.
+    /// Number of the resource for the answer, among the 16 that every phone
+    /// of the cell knows before it has a connection.
     pub resource: usize,
+    /// What the message itself says of the resource, 0 to 7: the number of
+    /// the resource among those the connection gave this phone.
+    pub indicator: usize,
     /// Slots from the block to the answer.
     pub delay: usize,
 }
@@ -417,6 +466,7 @@ impl Assignment {
             process: number(23, 4) as u8,
             // TS 38.213, section 9.2.1.
             resource: 2 * element / region.elements() + 2 * number(31, 3),
+            indicator: number(31, 3),
             delay: number(34, 3) + 1,
         })
     }
@@ -437,6 +487,8 @@ pub struct Permission {
     pub version: u8,
     /// Which of 16 blocks in flight it is.
     pub process: u8,
+    /// How the power is to change, in decibels (TS 38.213, table 7.1.1-1).
+    pub power: i8,
 }
 
 impl Permission {
@@ -451,6 +503,7 @@ impl Permission {
             new_data: bits[20] == 1,
             version: number(21, 2) as u8,
             process: number(23, 4) as u8,
+            power: [-1, 0, 1, 3][number(27, 2)],
         })
     }
 }

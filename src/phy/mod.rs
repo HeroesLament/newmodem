@@ -10,19 +10,22 @@ pub mod math;
 pub mod pbch;
 pub mod pdcch;
 pub mod pdsch;
+pub mod polar;
 pub mod prach;
 mod prach_tables;
 pub mod pucch;
 pub mod pusch;
-pub mod polar;
 pub mod resample;
-pub mod upsample;
 pub mod search;
 pub mod ssb;
+#[cfg(test)]
+pub(crate) mod testgen;
 pub mod track;
 pub mod uplink;
-#[cfg(test)]
-mod testgen;
+pub mod upsample;
+pub mod waveform;
+
+pub use waveform::{Spacing, Waveform, MAX_BLOCKS, MAX_FFT, MAX_SLOT, MAX_WIDTH};
 
 use crate::radio::Sample;
 use kernel::Lanes;

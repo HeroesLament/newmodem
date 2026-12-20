@@ -63,7 +63,11 @@ impl<'a> Reader<'a> {
     /// Fails if that is past the end of the message.
     pub fn jump(&mut self, width: usize) -> Result<(), Malformed> {
         self.at += width;
-        if self.at <= 8 * self.bytes.len() { Ok(()) } else { Err(Malformed) }
+        if self.at <= 8 * self.bytes.len() {
+            Ok(())
+        } else {
+            Err(Malformed)
+        }
     }
 
     /// Reads past the parts added to a sequence by later versions, if any.

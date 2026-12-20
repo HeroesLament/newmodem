@@ -31,7 +31,8 @@ fn finds_the_cell() {
         let (mut good, mut all) = (0, 0);
         for q in noise.chunks_exact(5_000) {
             let part = |s: i16, q: i16| (s as f64 * gain + q as f64) as i16;
-            let x: Vec<Sample> = cell.iter().zip(q).map(|(s, q)| Sample::new(part(s.re, q.re), part(s.im, q.im))).collect();
+            let x: Vec<Sample> =
+                cell.iter().zip(q).map(|(s, q)| Sample::new(part(s.re, q.re), part(s.im, q.im))).collect();
             good += search.in_recording(&x).is_some_and(|c| c.pci == found.pci) as u32;
             all += 1;
         }

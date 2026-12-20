@@ -152,7 +152,8 @@ pub const LOUDEST: i16 = 26_000;
 #[inline(always)]
 pub fn gain(burst: &[Sample]) -> i16 {
     // Only whole vectors can be done at once.
-    let (whole, rest) = if burst.as_ptr().addr() % 16 == 0 { burst.split_at(burst.len() / 4 * 4) } else { (&[][..], burst) };
+    let (whole, rest) =
+        if burst.as_ptr().addr() % 16 == 0 { burst.split_at(burst.len() / 4 * 4) } else { (&[][..], burst) };
     let rest = rest.iter().map(|s| s.re.unsigned_abs().max(s.im.unsigned_abs())).max().unwrap_or(0);
     let peak = if whole.is_empty() { rest } else { rest.max(kernel::loudest(super::vectors(whole))) }.max(1);
     (((LOUDEST as i32) << 10) / peak as i32).min(i16::MAX as i32) as i16
@@ -217,7 +218,7 @@ mod tests {
         widen(back);
         for (b, a) in back.iter().zip(&before[..16]) {
             for (b, a) in [(b.re, a.re), (b.im, a.im)] {
-                let small = (a as i32 * scale as i32 >> 15).clamp(-101, 101);
+                let small = ((a as i32 * scale as i32) >> 15).clamp(-101, 101);
                 assert_eq!(b as i32, small << 8);
                 assert!((small * 8_000 / 101 - a as i32).abs() < 100 || small.abs() == 101);
             }

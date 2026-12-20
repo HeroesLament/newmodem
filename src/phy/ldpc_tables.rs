@@ -1,6 +1,8 @@
 // Base graph 2 of TS 38.212, table 5.3.2-3.
 
 /// First edge of each row, and the end.
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".data.hot")]
 pub static ROWS: [u8; 43] = [
     0, 8, 18, 26, 36, 40, 46, 52, 58, 62, 67, 72, 77, 81, 86, 91, 95, 100, 105, 109, 113, 117,
     121, 124, 128, 132, 135, 140, 143, 147, 150, 155, 158, 162, 166, 170, 174, 178, 181, 185,
@@ -8,6 +10,8 @@ pub static ROWS: [u8; 43] = [
 ];
 
 /// Column of each edge.
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".data.hot")]
 pub static COLUMNS: [u8; 197] = [
     0, 1, 2, 3, 6, 9, 10, 11, 0, 3, 4, 5, 6, 7, 8, 9, 11, 12, 0, 1, 3, 4, 8, 10, 12, 13, 1, 2,
     4, 5, 6, 7, 8, 9, 10, 13, 0, 1, 11, 14, 0, 1, 5, 7, 11, 15, 0, 5, 7, 9, 11, 16, 1, 5, 7, 11,
@@ -20,6 +24,8 @@ pub static COLUMNS: [u8; 197] = [
 ];
 
 /// Shift of each edge, for the eight sets of lifting sizes.
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".data.hot")]
 pub static SHIFTS: [[u8; 8]; 197] = [
     [9, 174, 0, 72, 3, 156, 143, 145],
     [117, 97, 0, 110, 26, 143, 19, 131],

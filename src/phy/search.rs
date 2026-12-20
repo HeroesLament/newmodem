@@ -1,10 +1,10 @@
 //! Finds a cell and its timing in a recording.
 
 use super::fft::{self, root, Symbol};
+use super::kernel::{self, Lanes, LANES};
 use super::math::{angle, const_sin, mul_conj, q15, rotate};
 use super::pbch::{self, Broadcast};
 use super::ssb::{self, Sss, SYNC_FIRST, SYNC_LEN, WIDTH};
-use super::kernel::{self, Lanes, LANES};
 use super::{parts, Pci, CP, CP_LONG, EARLY, FFT_SIZE, FRAME, SAMPLE_RATE_HZ, SUBCARRIER_HZ};
 use crate::radio::{Radio, Sample, SampleTime, MAX_BURST};
 
@@ -189,7 +189,7 @@ impl Search {
         if recording.len() < BLOCK_LEN {
             return None;
         }
-        let peak = self.coarse(recording)?;
+        let peak = self.coarse(recording, None, MIN_QUALITY)?;
         let (start, turn_per_sample) = self.refine(recording, peak)?;
         let block = self.block(recording, start, turn_per_sample)?;
         let pci = self.identify(&block, peak.nid2);
@@ -204,12 +204,36 @@ impl Search {
         })
     }
 
+    /// Only the primary signal of `nid2` in `recording`: where it starts (after
+    /// its cyclic prefix), the frequency offset in hertz, and its quality.
+    /// For timing cells whose blocks lie on top of each other, where the
+    /// strongest one hides the others from [`in_recording`](Self::in_recording)
+    /// and their broadcast channels cannot be decoded.
+    ///
+    /// # Panics
+    /// If `recording` is longer than [`MAX_BURST`].
+    ///
+    /// Quality is the signal's share of the energy in the window, in
+    /// thousandths, so a cell under a stronger one on the same symbols scores
+    /// low however clean it is: `min_quality` (the usual search takes 250)
+    /// can be set lower for that.
+    pub fn primary(&mut self, recording: &[Sample], nid2: u16, min_quality: u16) -> Option<(usize, i32, u16)> {
+        if recording.len() < BLOCK_LEN {
+            return None;
+        }
+        let peak = self.coarse(recording, Some(nid2), min_quality)?;
+        let (start, turn_per_sample) = self.refine(recording, peak)?;
+        let hz = ((turn_per_sample as i64 * SAMPLE_RATE_HZ as i64) >> 32) as i32;
+        Some((start, hz, peak.quality))
+    }
+
     // The steps are functions of their own, so that their memory does not add up
     // on the stack.
 
-    /// Finds the strongest primary signal, to within a few samples.
+    /// Finds the strongest primary signal, to within a few samples; with
+    /// `only`, the strongest of that one.
     #[inline(never)]
-    fn coarse(&mut self, recording: &[Sample]) -> Option<Peak> {
+    fn coarse(&mut self, recording: &[Sample], only: Option<u16>, min_quality: u16) -> Option<Peak> {
         let low = &mut self.low[..(recording.len() - TAPS) / DECIMATION];
         decimate(recording, self.ssb_offset, low);
         // 11 bits and a sign: 128 products of 23 bits stay within 32.
@@ -227,12 +251,15 @@ impl Search {
 
         // Strength over energy is compared without dividing: only the rare
         // new best gets its quality worked out.
-        let mut best = Peak { quality: MIN_QUALITY - 1, ..Peak::default() };
+        let mut best = Peak { quality: min_quality.max(1) - 1, ..Peak::default() };
         // The correlation may read a little past its window.
         for at in 0..low.len() - SHORT - LANES / 2 {
             let window = parts(&low[at..at + SHORT + LANES / 2]);
             let full = (energy as u64 * reference as u64) >> 10;
             for (nid2, replica) in self.replicas.iter().enumerate() {
+                if only.is_some_and(|o| o as usize != nid2) {
+                    continue;
+                }
                 let found = (replica.strength(window) >> 10) * 1000;
                 if full > 0 && found >= full * (best.quality as u64 + 1) {
                     let quality = (found / full).min(1000) as u16;
@@ -241,7 +268,7 @@ impl Search {
             }
             energy = energy + power(low[at + SHORT]) - power(low[at]);
         }
-        (best.quality >= MIN_QUALITY).then_some(best)
+        (best.quality >= min_quality).then_some(best)
     }
 
     /// Finds the exact sample at which the primary signal starts, after its
@@ -274,15 +301,14 @@ impl Search {
     fn block(&self, recording: &[Sample], start: usize, turn_per_sample: i32) -> Option<Block> {
         let first = start.checked_sub(EARLY)?;
         let used = recording.get(first..first + (ssb::SYMBOLS - 1) * STEP + FFT_SIZE)?;
-        let mut block =
-            Block { symbols: [[Sample::ZERO; WIDTH]; ssb::SYMBOLS], halvings: [0; ssb::SYMBOLS] };
+        let mut block = Block { symbols: [[Sample::ZERO; WIDTH]; ssb::SYMBOLS], halvings: [0; ssb::SYMBOLS] };
         for (l, (out, halvings)) in block.symbols.iter_mut().zip(&mut block.halvings).enumerate() {
             let mut x = Symbol::ZERO;
-            for (n, (x, &s)) in x.0.iter_mut().zip(&used[l * STEP..]).enumerate() {
+            for (n, (x, &s)) in x.0[..FFT_SIZE].iter_mut().zip(&used[l * STEP..]).enumerate() {
                 let turn = turn_per_sample.wrapping_mul((l * STEP + n) as i32);
                 *x = rotate(s, root(-((turn as u32 >> 23) as i32)));
             }
-            *halvings = fft::forward(&mut x);
+            *halvings = fft::forward(&mut x, FFT_SIZE);
             for (k, out) in out.iter_mut().enumerate() {
                 *out = x.0[bin(k as i32 - WIDTH as i32 / 2 + self.ssb_offset as i32)];
             }
@@ -351,8 +377,8 @@ fn pss_in_time(nid2: u16, offset: i16) -> [Sample; FFT_SIZE] {
         let k = (SYNC_FIRST + n) as i32 - WIDTH as i32 / 2 + offset as i32;
         x.0[bin(k)].re = 1000 * sign as i16;
     }
-    fft::inverse(&mut x);
-    x.0
+    fft::inverse(&mut x, FFT_SIZE);
+    *x.0.first_chunk().expect("a symbol holds 512 samples")
 }
 
 /// Moves the synchronisation block to the centre and keeps one sample in
@@ -422,7 +448,8 @@ struct Replica {
 }
 
 impl Replica {
-    const EMPTY: Self = Self { re: [Lanes([0; LANES]); 2 * SHORT / LANES], im: [Lanes([0; LANES]); 2 * SHORT / LANES], energy: 0 };
+    const EMPTY: Self =
+        Self { re: [Lanes([0; LANES]); 2 * SHORT / LANES], im: [Lanes([0; LANES]); 2 * SHORT / LANES], energy: 0 };
 
     fn new(nid2: u16) -> Self {
         let full = pss_in_time(nid2, 0);

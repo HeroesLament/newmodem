@@ -1,3 +1,4 @@
 /target
 /bench/*/target
 /firmware/target
+/.vscode

@@ -40,10 +40,10 @@ use core::sync::atomic::{AtomicPtr, Ordering};
 
 use esp_hal::clock::CpuClock;
 use esp_hal::delay::Delay;
+use esp_hal::psram::{Psram, PsramConfig, PsramMode, SpiRamFreq};
 use esp_hal::rtc_cntl::{Rtc, Rwdt, RwdtStage};
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::Duration;
-use esp_hal::psram::{Psram, PsramConfig, PsramMode, SpiRamFreq};
 use nrwave::phone::Memory;
 use nrwave::radio::Sample;
 use nrwave::remote::Line;
@@ -146,6 +146,10 @@ extern "C" fn recorder() -> ! {
     unsafe { stream::run(RING.load(Ordering::Acquire), &mut *(RECORDER as *mut Work)) }
 }
 
+/// Ticks of the clock (16 MHz) that the board waits for an order before it
+/// goes on the air by itself.
+const ALONE: u64 = 3 * 16_000_000;
+
 /// Waits for orders, on the processor of the phone.
 fn obey(mut watchdog: Rwdt) {
     vectors_on();
@@ -155,10 +159,21 @@ fn obey(mut watchdog: Rwdt) {
     let ring = RING.load(Ordering::Acquire);
     let mut up = None;
     let mut tuned = None;
+    // Built with a SIM card, and nobody says anything for three seconds after
+    // power came: the board is on its own, and goes on the air.
+    let started = radio::clock();
+    let mut alone = phone::has_card();
     loop {
         // The watchdog is for orders that hang, not for waiting.
         watchdog.feed();
+        if alone && radio::clock() - started > ALONE {
+            watchdog.enable();
+            let receiver = up.get_or_insert_with(|| Receiver::new(|_| ()));
+            // SAFETY: the ring is that of `recorder`.
+            unsafe { phone::walk(receiver, ring, memory, || watchdog.feed()) };
+        }
         let Some(order) = Usb.poll() else { continue };
+        alone = false;
         match (order, &mut up) {
             (b'L', None) => phone::borrow(memory),
             (b'U', _) => {
@@ -246,7 +261,9 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
             out(reg) cause, out(reg) address, out(reg) place, out(reg) stack)
     };
     let line = info.location().map_or(0, |l| l.line());
-    for (name, value) in [(b'c', core >> 13 & 1), (b'l', line), (b'e', cause), (b'a', address), (b'p', place), (b's', stack)] {
+    for (name, value) in
+        [(b'c', core >> 13 & 1), (b'l', line), (b'e', cause), (b'a', address), (b'p', place), (b's', stack)]
+    {
         let mut text = *b" ?=????????";
         text[1] = name;
         for (i, digit) in text[3..].iter_mut().enumerate() {

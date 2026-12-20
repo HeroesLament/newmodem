@@ -178,7 +178,10 @@ mod tests {
         // A tone and an offset, in 10 bits.
         let words: Vec<[u32; 4]> = (0..4_000)
             .map(|n| tone(1e6, 16e6, n as f64))
-            .map(|(re, im)| ((re / 64.0 + 30.0).round() as i32 as u32 & 0x3ff) << 10 | (im / 64.0 - 50.0).round() as i32 as u32 & 0x3ff)
+            .map(|(re, im)| {
+                ((re / 64.0 + 30.0).round() as i32 as u32 & 0x3ff) << 10
+                    | (im / 64.0 - 50.0).round() as i32 as u32 & 0x3ff
+            })
             // Whatever is above does not count.
             .map(|w| w | 0xabc0_0000)
             .collect::<Vec<u32>>()

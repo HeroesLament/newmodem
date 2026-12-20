@@ -7,7 +7,7 @@ use crate::radio::Sample;
 
 /// Largest part in `x`.
 pub fn peak(x: &Symbol) -> Peak {
-    Peak(x.0.iter().fold(0, |p, &s| larger(p, s)))
+    Peak(x.0[..FFT_SIZE].iter().fold(0, |p, &s| larger(p, s)))
 }
 
 fn larger(p: u16, s: Sample) -> u16 {
@@ -19,8 +19,8 @@ fn larger(p: u16, s: Sample) -> u16 {
 pub(crate) fn stage(x: &Symbol, y: &mut Symbol, roots: &Roots, shift: u32) -> Peak {
     let shift = ROOT_BITS + shift;
     let mut peak = 0;
-    let (sums, differences) = y.0.split_at_mut(FFT_SIZE / 2);
-    for (((pair, w), sum), difference) in x.0.chunks_exact(2).zip(&roots.0).zip(sums).zip(differences) {
+    let (sums, differences) = y.0[..FFT_SIZE].split_at_mut(FFT_SIZE / 2);
+    for (((pair, w), sum), difference) in x.0[..FFT_SIZE].chunks_exact(2).zip(&roots.0).zip(sums).zip(differences) {
         let (a, b) = (pair[0], pair[1]);
         let halve = |v: i16| ((v as i32) << ROOT_BITS >> shift) as i16;
         let (p_re, p_im) = (halve(a.re), halve(a.im));
@@ -108,7 +108,7 @@ pub fn scatter(rest: &[Bytes], checks: &[Check], message: &mut [Bytes], soft: &m
 /// least 4 samples more than a symbol, which the vector version may read.
 pub(crate) fn shift(x: &[Sample], table: &Symbol, turn: &Sample, out: &mut Symbol) {
     assert!(x.len() >= FFT_SIZE + 4);
-    for ((out, &x), &w) in out.0.iter_mut().zip(x).zip(&table.0) {
+    for ((out, &x), &w) in out.0[..FFT_SIZE].iter_mut().zip(x).zip(&table.0) {
         *out = mul(mul(x, w, ROOT_BITS + 1), *turn, ROOT_BITS);
     }
 }
@@ -117,7 +117,7 @@ pub(crate) fn shift(x: &[Sample], table: &Symbol, turn: &Sample, out: &mut Symbo
 /// of `bits`, multiplies all by `turn` and shifts by the second. What does not
 /// fit is cut off at the top, so that the caller has to leave room.
 pub fn turn(x: &Symbol, table: &Symbol, turn: &Sample, bits: [u32; 2], out: &mut Symbol) {
-    for ((out, &x), &w) in out.0.iter_mut().zip(&x.0).zip(&table.0) {
+    for ((out, &x), &w) in out.0[..FFT_SIZE].iter_mut().zip(&x.0).zip(&table.0) {
         *out = mul(mul(x, w, bits[0]), *turn, bits[1]);
     }
 }
@@ -125,7 +125,7 @@ pub fn turn(x: &Symbol, table: &Symbol, turn: &Sample, bits: [u32; 2], out: &mut
 /// Adds `x` times `turn`, which has 15 fraction bits, to `out`. As for
 /// [`turn`](turn()), no product may be larger than a sample; sums may.
 pub fn add_turned(x: &Symbol, turn: &Sample, out: &mut [Lanes]) {
-    for (out, x) in out.iter_mut().zip(x.vectors()) {
+    for (out, x) in out.iter_mut().zip(&x.vectors()[..FFT_SIZE / 4]) {
         for (out, x) in out.0.chunks_exact_mut(2).zip(x.0.chunks_exact(2)) {
             let v = mul(Sample::new(x[0], x[1]), *turn, 15);
             (out[0], out[1]) = (out[0].saturating_add(v.re), out[1].saturating_add(v.im));
@@ -152,7 +152,7 @@ pub fn add_shifted(sum: &mut [u32], ring: &[u32], bits: u32) {
 
 /// Swaps the two parts of every sample.
 pub fn swap(x: &mut Symbol) {
-    x.0.iter_mut().for_each(|s| *s = Sample::new(s.im, s.re));
+    x.0[..FFT_SIZE].iter_mut().for_each(|s| *s = Sample::new(s.im, s.re));
 }
 
 fn mul(a: Sample, b: Sample, bits: u32) -> Sample {
@@ -162,7 +162,7 @@ fn mul(a: Sample, b: Sample, bits: u32) -> Sample {
 
 /// Puts every sample of `x` at its place with the bits in reverse.
 pub(crate) fn reorder(x: &Symbol, _: &Order, out: &mut Symbol) {
-    for (i, &x) in x.0.iter().enumerate() {
+    for (i, &x) in x.0[..FFT_SIZE].iter().enumerate() {
         out.0[i.reverse_bits() >> (usize::BITS - FFT_SIZE.trailing_zeros())] = x;
     }
 }

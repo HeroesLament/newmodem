@@ -14,7 +14,10 @@
 //! known 5 MHz cell at 15 kHz spacing, one antenna, QPSK. Samples are 16-bit
 //! integers and nothing uses floating point at run time.
 #![cfg_attr(not(any(test, feature = "std")), no_std)]
-#![cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), feature(asm_experimental_arch, link_llvm_intrinsics, abi_unadjusted))]
+#![cfg_attr(
+    all(feature = "esp32s3", target_arch = "xtensa"),
+    feature(asm_experimental_arch, link_llvm_intrinsics, abi_unadjusted)
+)]
 #![cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(internal_features))]
 #![deny(unsafe_code)]
 #![warn(missing_docs)]

@@ -1,13 +1,16 @@
 //! The first thing a phone sends: a long preamble of format 0, TS 38.211
 //! sections 5.3.2 and 6.3.3.
 
+use super::fft::synthesize_with as synthesize;
 use super::fft::{self, root, Symbol};
-use super::grid::WIDTH;
 use super::kernel::{self, Lanes, LANES};
 use super::math::{clamp16, const_sin, rotate};
 use super::prach_tables::ROOTS;
-use super::uplink::synthesize;
-use super::{vectors_mut, FFT_SIZE};
+use super::{vectors_mut, Waveform, FFT_SIZE, MAX_FFT};
+
+/// Subcarriers of the channel the preamble is placed in. For now the preamble
+/// is made in the narrow waveform only.
+const WIDTH: usize = Waveform::NARROW.width();
 use crate::radio::Sample;
 
 /// Subcarriers of the preamble, 1.25 kHz apart.
@@ -55,8 +58,14 @@ impl Occasions {
             _ => return None,
         };
         let shift = *SHIFTS.get(shifts as usize)?;
-        (first_block as usize + 6 <= WIDTH / 12 && (root as usize) < ROOTS.len())
-            .then_some(Self { period, frame, slot, first_block, root, shift })
+        (first_block as usize + 6 <= WIDTH / 12 && (root as usize) < ROOTS.len()).then_some(Self {
+            period,
+            frame,
+            slot,
+            first_block,
+            root,
+            shift,
+        })
     }
 
     /// True if there is an occasion in slot `slot` of frame `frame`.
@@ -90,7 +99,7 @@ impl Occasions {
         body.fill(Lanes([0; LANES]));
         // The transform of twelve symbols in one is twelve of one symbol, each
         // over every twelfth bin, turned and added.
-        let mut table = Symbol([Sample::new(1 << 14, 0); FFT_SIZE]);
+        let mut table = Symbol([Sample::new(1 << 14, 0); MAX_FFT]);
         let (mut x, mut y) = (Symbol::ZERO, Symbol::ZERO);
         for part in 0..FINER {
             if part > 0 {
@@ -104,7 +113,7 @@ impl Occasions {
                 let Sample { re, im } = tones.at(k);
                 x.0[bin.rem_euclid(FFT_SIZE as i32) as usize] = Sample::new(im, re);
             }
-            let done = fft::forward_with(&mut x, &mut y) as i32;
+            let done = fft::forward_with(&mut x, &mut y, FFT_SIZE) as i32;
             synthesize(&x, &table, 0, HALVINGS - done, &mut y);
             for (i, out) in body.chunks_exact_mut(FFT_SIZE / 4).enumerate() {
                 let turn = ((part * i % FINER) as u64) << 32;
@@ -121,7 +130,7 @@ const HALVINGS: i32 = 6;
 /// One turn, backwards, in the twelve symbols of a preamble: the first symbol.
 /// 14 fraction bits.
 static SLOWEST: Symbol = {
-    let mut t = [Sample::ZERO; FFT_SIZE];
+    let mut t = [Sample::ZERO; MAX_FFT];
     let mut n = 0;
     while n < FFT_SIZE {
         let turns = -(n as f64) / BODY as f64;
@@ -191,8 +200,10 @@ mod tests {
         let per_root = if occasions.shift == 0 { 1 } else { LENGTH / occasions.shift as usize };
         let u = ROOTS[occasions.root as usize + number as usize / per_root] as u64;
         let shift = number as usize % per_root * occasions.shift as usize;
-        let x: Vec<f64> =
-            (0..LENGTH).map(|n| ((n + shift) % LENGTH) as u64).map(|i| -PI * (u * i * (i + 1) % 1678) as f64 / 839.0).collect();
+        let x: Vec<f64> = (0..LENGTH)
+            .map(|n| ((n + shift) % LENGTH) as u64)
+            .map(|i| -PI * (u * i * (i + 1) % 1678) as f64 / 839.0)
+            .collect();
         let first = 12.0 * (12.0 * occasions.first_block as f64 - 150.0) + 7.0;
         let body = &out[PREFIX..];
         // Each subcarrier over its definition has to be the same number.

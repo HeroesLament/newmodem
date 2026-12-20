@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Can you hear me now?</title>
+<style>
+  :root {
+    --ground: #f6f5f1; --card: #ffffff; --ink: #1c1d1f; --quiet: #6b6f76; --line: #dcdad3;
+    --one: #1f6feb; --two: #c2410c; --good: #1a7f37; --weak: #b7791f; --lost: #b42318;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --ground: #131416; --card: #1d1f22; --ink: #ecebe7; --quiet: #9a9da3; --line: #303338;
+      --one: #6ea8ff; --two: #ff9d5c; --good: #4ac26b; --weak: #e3b341; --lost: #ff7b72;
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--ground); color: var(--ink); font: 15px/1.4 system-ui, sans-serif; }
+  main { max-width: 720px; margin: 0 auto; padding: 14px; }
+  h1 { font-size: 15px; font-weight: 600; margin: 0 0 10px; color: var(--quiet); letter-spacing: .02em; }
+  #verdict { font-size: 30px; font-weight: 700; line-height: 1.15; margin: 4px 0 2px; }
+  #detail { color: var(--quiet); min-height: 1.4em; }
+  .cells { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 14px 0; }
+  .cell { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px; border-top: 4px solid var(--line); }
+  .cell.one { border-top-color: var(--one); } .cell.two { border-top-color: var(--two); }
+  .cell.serving { outline: 2px solid var(--ink); outline-offset: -1px; }
+  .cell h2 { font-size: 14px; margin: 0 0 6px; display: flex; justify-content: space-between; font-weight: 600; }
+  .cell h2 span { color: var(--quiet); font-weight: 400; }
+  .big { font-size: 26px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .big small { font-size: 13px; font-weight: 400; color: var(--quiet); }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 1px 10px; margin: 8px 0 0; font-variant-numeric: tabular-nums; }
+  dt { color: var(--quiet); } dd { margin: 0; text-align: right; }
+  canvas { width: 100%; height: 190px; background: var(--card); border: 1px solid var(--line); border-radius: 10px; display: block; }
+  .legend { display: flex; gap: 14px; color: var(--quiet); font-size: 13px; margin: 6px 2px 14px; }
+  .legend i { display: inline-block; width: 14px; height: 3px; vertical-align: middle; margin-right: 5px; }
+  .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; margin-bottom: 12px; }
+  button { font: inherit; padding: 10px 14px; border-radius: 8px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  button:disabled { color: var(--quiet); }
+  label { color: var(--quiet); } input[type=number] { width: 4.5em; font: inherit; padding: 6px; border-radius: 6px; border: 1px solid var(--line); background: var(--card); color: var(--ink); }
+  #log { font: 12px/1.5 ui-monospace, monospace; color: var(--quiet); white-space: pre-wrap; max-height: 11em; overflow: auto; border-top: 1px solid var(--line); padding-top: 8px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>CAN YOU HEAR ME NOW?</h1>
+  <div id="verdict">Waiting for the base stations</div>
+  <div id="detail"></div>
+
+  <div class="cells">
+    <div class="cell one" id="cell1"><h2>Cell 1 <span class="state">no gNB</span></h2>
+      <div class="big"><span class="snr">–</span> <small>dB uplink SNR</small></div>
+      <dl><dt>Level</dt><dd class="level">–</dd><dt>Uplink blocks</dt><dd class="up">–</dd><dt>Downlink blocks</dt><dd class="down">–</dd><dt>Timing</dt><dd class="timing">–</dd><dt>Phone</dt><dd class="phone">–</dd></dl></div>
+    <div class="cell two" id="cell2"><h2>Cell 2 <span class="state">no gNB</span></h2>
+      <div class="big"><span class="snr">–</span> <small>dB uplink SNR</small></div>
+      <dl><dt>Level</dt><dd class="level">–</dd><dt>Uplink blocks</dt><dd class="up">–</dd><dt>Downlink blocks</dt><dd class="down">–</dd><dt>Timing</dt><dd class="timing">–</dd><dt>Phone</dt><dd class="phone">–</dd></dl></div>
+  </div>
+
+  <canvas id="chart" width="1400" height="380"></canvas>
+  <div class="legend"><span><i style="background:var(--one)"></i>cell 1 SNR</span><span><i style="background:var(--two)"></i>cell 2 SNR</span><span><i style="background:var(--lost)"></i>uplink blocks lost</span><span>last 3 minutes</span></div>
+
+  <div class="controls">
+    <button id="move" disabled>Hand over</button>
+    <label><input type="checkbox" id="auto"> hand over by itself below <input type="number" id="floor" value="8" step="1"> dB</label>
+  </div>
+  <div id="log"></div>
+</main>
+<script>
+const SPAN = 180, HOLD = 3, REST = 8;
+const cells = [null, {up: false, phone: null, at: 0, low: 0, since: 0}, {up: false, phone: null, at: 0, low: 0, since: 0}];
+const points = [];            // {t, cell, snr, lost}
+let moved = 0;
+const $ = (q, root = document) => root.querySelector(q);
+const say = (text) => { const l = $('#log'); l.textContent = new Date().toLocaleTimeString() + '  ' + text + '\n' + l.textContent.slice(0, 4000); };
+const share = (ok, nok) => ok + nok ? `${ok} ok, ${nok} lost` : 'none';
+// What the gNB measured of the uplink in a report, if it measured anything: with no block it gives a number without meaning.
+const heard = (p) => p.ul_nof_ok + p.ul_nof_nok > 0 && p.pusch_snr_db != null && Math.abs(p.pusch_snr_db) < 60 ? p.pusch_snr_db : null;
+
+function serving() {
+  const now = Date.now() / 1000;
+  const live = [1, 2].filter(c => cells[c].phone && now - cells[c].at < 3);
+  // After a move both may still list it for a moment: the later one counts.
+  return live.sort((a, b) => cells[b].since - cells[a].since)[0] || 0;
+}
+
+function show() {
+  const now = Date.now() / 1000, s = serving();
+  for (const c of [1, 2]) {
+    const el = $('#cell' + c), cell = cells[c], p = cell.phone;
+    const live = p && now - cell.at < 3;
+    el.classList.toggle('serving', s === c);
+    $('.state', el).textContent = !cell.up ? 'no gNB' : live ? 'has the phone' : 'no phone';
+    $('.snr', el).textContent = live && cell.snr != null ? cell.snr.toFixed(1) : '–';
+    $('.level', el).textContent = live && p.pusch_rsrp_db != null ? p.pusch_rsrp_db.toFixed(1) + ' dB' : '–';
+    $('.up', el).textContent = live ? share(p.ul_nof_ok, p.ul_nof_nok) : '–';
+    $('.down', el).textContent = live ? share(p.dl_nof_ok, p.dl_nof_nok) : '–';
+    $('.timing', el).textContent = live && p.pusch_ta_ns ? (p.pusch_ta_ns / 1000).toFixed(2) + ' µs' : '–';
+    $('.phone', el).textContent = live ? '0x' + p.rnti.toString(16) : '–';
+  }
+  const v = $('#verdict'), d = $('#detail'), p = s && cells[s].phone;
+  if (!cells[1].up && !cells[2].up) { v.textContent = 'No base station answers'; v.style.color = 'var(--lost)'; d.textContent = ''; }
+  else if (!s) { v.textContent = 'Nobody hears the phone'; v.style.color = 'var(--lost)'; d.textContent = 'No cell lists it right now.'; }
+  else {
+    const lost = p.ul_nof_nok, all = p.ul_nof_ok + p.ul_nof_nok, snr = cells[s].snr;
+    const bad = all && lost / all > 0.3, weak = snr != null && snr < Number($('#floor').value);
+    v.textContent = `Cell ${s} hears you` + (bad ? ', badly' : weak ? ', faintly' : '');
+    v.style.color = bad ? 'var(--lost)' : weak ? 'var(--weak)' : 'var(--good)';
+    d.textContent = all ? `${Math.round(100 * (1 - lost / all))}% of uplink blocks arrive` + (snr != null ? `, ${snr.toFixed(1)} dB` : '') : 'Connected, nothing sent in the last report.';
+  }
+  const b = $('#move');
+  b.disabled = !s;
+  b.textContent = s ? `Hand over to cell ${3 - s}` : 'Hand over';
+  draw();
+}
+
+function draw() {
+  const c = $('#chart'), g = c.getContext('2d'), W = c.width, H = c.height, css = getComputedStyle(document.documentElement);
+  const colour = n => css.getPropertyValue(n).trim();
+  const now = Date.now() / 1000, lo = -10, hi = 40, left = 70, bottom = H - 36;
+  const x = t => left + (W - left - 10) * (1 - (now - t) / SPAN), y = v => 12 + (bottom - 12) * (1 - (Math.min(hi, Math.max(lo, v)) - lo) / (hi - lo));
+  g.clearRect(0, 0, W, H);
+  g.font = '22px system-ui'; g.fillStyle = colour('--quiet'); g.strokeStyle = colour('--line'); g.lineWidth = 1;
+  for (let v = lo; v <= hi; v += 10) { g.beginPath(); g.moveTo(left, y(v)); g.lineTo(W - 10, y(v)); g.stroke(); g.fillText(v + ' dB', 6, y(v) + 7); }
+  for (let s = 0; s <= SPAN; s += 60) g.fillText(s ? `-${s / 60} min` : 'now', x(now - s) - (s ? 30 : 50), H - 8);
+  while (points.length && now - points[0].t > SPAN) points.shift();
+  for (const cell of [1, 2]) {
+    g.strokeStyle = colour(cell === 1 ? '--one' : '--two'); g.lineWidth = 4; g.beginPath();
+    let last = 0;
+    for (const p of points) if (p.cell === cell && p.snr != null) { if (p.t - last > 3) g.moveTo(x(p.t), y(p.snr)); else g.lineTo(x(p.t), y(p.snr)); last = p.t; }
+    g.stroke();
+  }
+  g.fillStyle = colour('--lost');
+  for (const p of points) if (p.lost > 0) g.fillRect(x(p.t) - 3, bottom - Math.min(1, p.lost) * 60, 6, Math.min(1, p.lost) * 60);
+}
+
+function handOver(why) {
+  const s = serving();
+  if (!s) return;
+  moved = Date.now() / 1000;
+  say(`asking cell ${s} to hand 0x${cells[s].phone.rnti.toString(16)} over to cell ${3 - s} (${why})`);
+  fetch(`/handover?from=${s}&rnti=${cells[s].phone.rnti}`).then(r => r.text()).then(t => say('  ' + t)).catch(e => say('  ' + e));
+}
+$('#move').onclick = () => handOver('by hand');
+
+const events = new EventSource('/events');
+events.onmessage = (e) => {
+  const m = JSON.parse(e.data), cell = cells[m.cell], now = Date.now() / 1000;
+  if ('up' in m) { cell.up = m.up; if (!m.up) cell.phone = null; say(`gNB of cell ${m.cell} ${m.up ? 'is there' : 'is gone'}`); }
+  for (const c of (m.report && m.report.cells) || []) {
+    cell.up = true;
+    for (const ev of c.event_list || []) say(`cell ${m.cell}: ${ev.event_type} 0x${ev.rnti.toString(16)}`);
+    // The phone is the one that sends: others are left over from before.
+    const list = (c.ue_list || []).slice().sort((a, b) => (b.ul_nof_ok + b.ul_nof_nok + b.dl_nof_ok) - (a.ul_nof_ok + a.ul_nof_nok + a.dl_nof_ok));
+    const p = list[0];
+    if (!p) { cell.phone = null; continue; }
+    if (!cell.phone || cell.phone.rnti !== p.rnti) { cell.since = now; cell.snr = null; }
+    cell.phone = p; cell.at = now;
+    // The last real measurement stays until the next one.
+    if (heard(p) != null) cell.snr = heard(p);
+    const all = p.ul_nof_ok + p.ul_nof_nok;
+    points.push({t: now, cell: m.cell, snr: heard(p), lost: all ? p.ul_nof_nok / all : 0});
+    // Faint for a while, and not just moved: try the other cell.
+    if (serving() === m.cell) {
+      if (heard(p) != null) cell.low = heard(p) < Number($('#floor').value) ? cell.low + 1 : 0;
+      if ($('#auto').checked && cell.low >= HOLD && now - moved > REST) { cell.low = 0; handOver('faint'); }
+    }
+  }
+  show();
+};
+events.onerror = () => { $('#verdict').textContent = 'No word from the monitor'; $('#verdict').style.color = 'var(--lost)'; };
+setInterval(show, 1000);
+</script>
+</body>
+</html>

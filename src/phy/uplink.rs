@@ -1,9 +1,9 @@
 //! From subcarriers to the samples of an uplink burst.
 
-use super::fft::{self, root, Symbol};
-use super::grid::{symbol_start, Row, Tuning, WIDTH};
+use super::fft::{self, Symbol};
+use super::grid::{symbol_start, Row, Tuning};
 use super::kernel::{self, Lanes};
-use super::{CP, CP_LONG, FFT_SIZE, SAMPLE_RATE_HZ, SLOT};
+use super::{Waveform, MAX_FFT};
 use crate::radio::Sample;
 
 /// Largest part of a subcarrier. Reference symbols and answers have it; data
@@ -30,7 +30,7 @@ impl<'a> Modulator<'a> {
     /// # Panics
     /// If it is shorter than a slot.
     pub fn new(burst: &'a mut [Sample], tuning: Tuning) -> Self {
-        assert!(burst.len() >= SLOT);
+        assert!(burst.len() >= tuning.wave.slot());
         Self { burst, tuning, symbols: core::mem::MaybeUninit::uninit(), ready: false, tell: &|_| () }
     }
 
@@ -44,21 +44,19 @@ impl<'a> Modulator<'a> {
     /// # Panics
     /// If the slot has no such symbol.
     pub fn symbol(&mut self, row: &Row, l: usize) {
+        let wave = self.tuning.wave;
         let [x, other] = Self::ready(&mut self.symbols, &mut self.ready);
-        let (used, rest) = x.vectors_mut().split_at_mut(WIDTH / 4);
-        kernel::copy(row.lanes(), used);
+        let (used, rest) = x.vectors_mut().split_at_mut(wave.width() / 4);
+        kernel::copy(&row.lanes()[..wave.width() / 4], used);
         kernel::zero(rest);
         // With the parts swapped before and after, the transform turns the
         // other way. In between everything is its own mirror image, so that
         // this is the receiver's table and phase.
-        kernel::swap(x);
-        let done = fft::forward_with(x, other) as i32;
-        synthesize(x, &fft::TURNED, self.tuning.phase(l), HALVINGS - done, other);
-        let (body, cp) = (symbol_start(l), prefix(l));
-        // All of these are multiples of four samples.
-        kernel::copy(super::vectors(&other.0[FFT_SIZE - cp..]), super::vectors_mut(&mut self.burst[body - cp..body]));
-        kernel::copy(other.vectors(), super::vectors_mut(&mut self.burst[body..body + FFT_SIZE]));
-        (self.tell)(body + FFT_SIZE);
+        swap(x, wave);
+        let done = fft::forward_with(x, other, wave.fft()) as i32;
+        fft::synthesize(x, wave, self.tuning.phase(l), HALVINGS - done, other);
+        let end = place(other, wave, l, self.burst);
+        (self.tell)(end);
     }
 }
 
@@ -69,7 +67,8 @@ impl Modulator<'_> {
         if !*ready {
             // SAFETY: room for two symbols, which are vectors without gaps, and
             // aligned as such.
-            let vectors = unsafe { core::slice::from_raw_parts_mut(symbols.as_mut_ptr().cast::<Lanes>(), 2 * FFT_SIZE / 4) };
+            let vectors =
+                unsafe { core::slice::from_raw_parts_mut(symbols.as_mut_ptr().cast::<Lanes>(), 2 * MAX_FFT / 4) };
             kernel::zero(vectors);
             *ready = true;
         }
@@ -82,46 +81,50 @@ impl Modulator<'_> {
     #[doc(hidden)]
     pub fn symbol_timed(&mut self, row: &Row, l: usize, clock: &dyn Fn() -> u32) -> [u32; 7] {
         let mut t = [clock(); 7];
+        let wave = self.tuning.wave;
         let [x, other] = Self::ready(&mut self.symbols, &mut self.ready);
-        let (used, rest) = x.vectors_mut().split_at_mut(WIDTH / 4);
-        kernel::copy(row.lanes(), used);
+        let (used, rest) = x.vectors_mut().split_at_mut(wave.width() / 4);
+        kernel::copy(&row.lanes()[..wave.width() / 4], used);
         kernel::zero(rest);
         t[1] = clock();
-        kernel::swap(x);
+        swap(x, wave);
         t[2] = clock();
-        let done = fft::forward_with(x, other) as i32;
+        let done = fft::forward_with(x, other, wave.fft()) as i32;
         t[3] = clock();
-        let (table, r, bits) = (&fft::TURNED, root(self.tuning.phase(l)), [15, (14 + HALVINGS - done) as u32]);
-        kernel::turn(x, table, &r, bits, other);
+        fft::synthesize(x, wave, self.tuning.phase(l), HALVINGS - done, other);
         t[4] = clock();
-        kernel::swap(other);
         t[5] = clock();
-        let (body, cp) = (symbol_start(l), prefix(l));
-        kernel::copy(super::vectors(&other.0[FFT_SIZE - cp..]), super::vectors_mut(&mut self.burst[body - cp..body]));
-        kernel::copy(other.vectors(), super::vectors_mut(&mut self.burst[body..body + FFT_SIZE]));
+        place(other, wave, l, self.burst);
         t[6] = clock();
         t
     }
 }
 
-/// Last step of a transform from frequency to time: multiplies by `table`,
-/// which has 14 fraction bits, and by the root at `phase`, halves `halvings`
-/// times and swaps the parts.
-pub(crate) fn synthesize(x: &Symbol, table: &Symbol, phase: i32, halvings: i32, out: &mut Symbol) {
-    // The table takes one, so that no product can overflow.
-    let bits = [15, (14 + halvings) as u32];
-    kernel::turn(x, table, &root(phase), bits, out);
-    kernel::swap(out);
+/// Swaps the two parts of every sample of a symbol of `wave`.
+fn swap(x: &mut Symbol, wave: Waveform) {
+    if super::MAX_FFT == super::FFT_SIZE || wave.fft() == super::FFT_SIZE {
+        kernel::swap(x);
+    } else {
+        x.0[..wave.fft()].iter_mut().for_each(|s| *s = Sample::new(s.im, s.re));
+    }
 }
 
-/// Samples in the cyclic prefix of symbol `l`.
-const fn prefix(l: usize) -> usize {
-    if l % 7 == 0 { CP_LONG } else { CP }
+/// Copies symbol `l` of `wave` from `samples` into `burst`, with its prefix.
+/// Returns the sample it ends at.
+fn place(samples: &Symbol, wave: Waveform, l: usize, burst: &mut [Sample]) -> usize {
+    let (n, body, cp) = (wave.fft(), symbol_start(wave, l), wave.cp(l));
+    // All of these are multiples of four samples.
+    kernel::copy(super::vectors(&samples.0[n - cp..n]), super::vectors_mut(&mut burst[body - cp..body]));
+    kernel::copy(super::vectors(&samples.0[..n]), super::vectors_mut(&mut burst[body..body + n]));
+    body + n
 }
 
-/// First sample of symbol `l` of a slot, with its prefix.
-pub(crate) const fn start(l: usize) -> usize {
-    symbol_start(l) - prefix(l)
+/// First sample of symbol `l` of a slot of `wave`, with its prefix.
+pub(crate) const fn start(wave: Waveform, l: usize) -> usize {
+    wave.symbol_start(l)
 }
 
-const _: () = assert!(SAMPLE_RATE_HZ as usize == 1000 * SLOT);
+/// Samples of the symbols in `symbols` of a slot of `wave`.
+pub(crate) const fn slot_samples(wave: Waveform, symbols: core::ops::Range<usize>) -> core::ops::Range<usize> {
+    wave.symbol_start(symbols.start)..wave.symbol_start(symbols.end)
+}

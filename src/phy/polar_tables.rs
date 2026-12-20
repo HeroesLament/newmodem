@@ -1,4 +1,5 @@
-// Numbers from TS 38.212.
+// Numbers from TS 38.212. Transcribed from OCUDU's copy of the table. See THIRD_PARTY.md and
+// LICENSES/OCUDU-BSD-3-Clause-Open-MPI.txt.
 
 /// Bit positions from least to most reliable, up to 512 (table 5.3.1.2-1).
 pub static RELIABILITY: [u16; 512] = [

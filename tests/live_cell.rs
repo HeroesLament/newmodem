@@ -10,7 +10,7 @@ use nrwave::stack::sib1::Sib1;
 use nrwave::ue::Receiver;
 
 const SSB_OFFSET: i16 = -10;
-const TUNING: Tuning = Tuning { centre_hz: 2_489_000_000, offset_hz: 0 };
+const TUNING: Tuning = Tuning::new(2_489_000_000, 0);
 
 fn samples(bytes: &[u8]) -> Vec<Sample> {
     let part = |b: &[u8]| i16::from_le_bytes([b[0], b[1]]);

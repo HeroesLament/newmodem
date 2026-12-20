@@ -19,7 +19,13 @@ pub struct Answers {
 
 /// Answers the `challenge`. `sequence` and `field` come with it and go into
 /// `proof` only.
-pub fn answer(key: &Block, operator: &Block, challenge: &Block, sequence: impl Fn([u8; 6]) -> [u8; 6], field: [u8; 2]) -> Answers {
+pub fn answer(
+    key: &Block,
+    operator: &Block,
+    challenge: &Block,
+    sequence: impl Fn([u8; 6]) -> [u8; 6],
+    field: [u8; 2],
+) -> Answers {
     let aes = Aes::new(key);
     let temp = aes.encrypt(&xor(challenge, operator));
     let start = xor(&temp, operator);
@@ -36,13 +42,7 @@ pub fn answer(key: &Block, operator: &Block, challenge: &Block, sequence: impl F
     let twice: [u8; 8] = core::array::from_fn(|i| if i < 6 { sequence[i] } else { field[i - 6] });
     let x: Block = core::array::from_fn(|i| twice[(i + 8) % 16 % 8] ^ operator[(i + 8) % 16]);
     let first = xor(&aes.encrypt(&xor(&temp, &x)), operator);
-    Answers {
-        proof: core::array::from_fn(|i| first[i]),
-        response,
-        cipher: part(4, 2),
-        integrity: part(8, 4),
-        mask,
-    }
+    Answers { proof: core::array::from_fn(|i| first[i]), response, cipher: part(4, 2), integrity: part(8, 4), mask }
 }
 
 #[cfg(test)]

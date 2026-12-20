@@ -13,7 +13,12 @@ mod tables {
 use tables::{COLUMNS, ROWS, SHIFTS};
 
 /// Largest lifting size supported: blocks of up to 2400 bits.
+#[cfg(not(feature = "small-blocks"))]
 pub const Z_MAX: usize = 240;
+/// With `small-blocks`: blocks of up to 1600 bits, which is all that a cell
+/// of 5 MHz sends at its most careful rates, in two thirds of the memory.
+#[cfg(feature = "small-blocks")]
+pub const Z_MAX: usize = 160;
 /// Most bits in a block, checksum included.
 pub const K_MAX: usize = 10 * Z_MAX;
 const COLUMNS_ALL: usize = 52;
@@ -98,6 +103,8 @@ impl Code {
 /// Checks to try first. A block that arrived well needs no more, and the time
 /// goes with their number.
 const FEW: usize = 6;
+/// Checks to try next: enough for most of the blocks that need more.
+const SOME: usize = 14;
 
 /// Soft bits of one block, and the memory to decode them (70 KB). Keeps what
 /// earlier transmissions of the block brought.
@@ -121,6 +128,11 @@ pub struct Decoder {
     rest: [[Bytes; STRIDE]; DEGREE],
     checks: [Check; STRIDE],
     bits: [Bytes; K_MAX / 16 + 2],
+    /// For blocks with each number of rows: which of the three tries, with
+    /// more checks each, the last one needed. The next one starts there.
+    needed: [u8; 43],
+    /// Blocks decoded, to try with fewer checks again now and then.
+    count: u8,
 }
 
 /// Soft bits of a block that could not be decoded (13 KB).
@@ -167,6 +179,8 @@ impl Decoder {
             rest: [[Bytes::ZERO; STRIDE]; DEGREE],
             checks: [Check { first: Bytes::ZERO, second: Bytes::ZERO, sign: Bytes::ZERO }; STRIDE],
             bits: [Bytes::ZERO; K_MAX / 16 + 2],
+            needed: [0; 43],
+            count: 0,
         }
     }
 
@@ -194,6 +208,9 @@ impl Decoder {
     ///
     /// # Panics
     /// If called after [`decode`](Self::decode) without a new start.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn add(&mut self, version: Redundancy, from: usize, piece: &[i8]) {
         assert!(!self.decoded, "already decoded");
         let Code { k, z, .. } = self.code;
@@ -272,6 +289,9 @@ impl Decoder {
     /// Decodes into `bytes`, which is as long as the block with its checksum.
     /// Returns whether the checksum matches. Goes over the checks at most
     /// `rounds` times.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn decode(&mut self, rounds: usize, bytes: &mut [u8]) -> bool {
         let blocks = self.span.div_ceil(16);
         self.decoded = true;
@@ -283,7 +303,15 @@ impl Decoder {
             close(column, self.span);
         }
         let mut ready = 0;
-        for (rows, rounds) in [(FEW.min(self.rows), 3), (self.rows, rounds)] {
+        let mut went = 0;
+        // Blocks like the last one usually need what that one needed, so the
+        // tries with fewer checks are left out, but for one in sixteen: it
+        // may have got better.
+        self.count = self.count.wrapping_add(1);
+        let kind = self.rows.min(42);
+        let first = (self.needed[kind] as usize).saturating_sub((self.count % 16 == 0) as usize);
+        let tries = [(FEW.min(self.rows), 2), (SOME.min(self.rows), 2), (self.rows, rounds)];
+        for (i, (rows, rounds)) in tries.into_iter().enumerate().skip(first) {
             for edge in ROWS[ready]..ROWS[rows] {
                 self.messages[edge as usize][..blocks].fill(Bytes::ZERO);
             }
@@ -291,7 +319,14 @@ impl Decoder {
             for _ in 0..rounds {
                 (0..rows).for_each(|row| self.row(row, blocks));
                 self.hard_bits(bytes);
+                went += 1;
                 if crc16(bytes) == 0 {
+                    // For the trace: times round, rows there are, and the
+                    // version it began with.
+                    let version = self.sent.map_or(0, |v| (v != Redundancy::FIRST) as u32);
+                    crate::ue::tally::mark(b'm', went | (self.rows as u32).min(15) << 4);
+                    crate::ue::tally::rounds(went, self.rows as u32, version);
+                    self.needed[kind] = i as u8;
                     return true;
                 }
             }
@@ -299,6 +334,9 @@ impl Decoder {
         false
     }
 
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     fn row(&mut self, row: usize, blocks: usize) {
         let z = self.code.z;
         let mut turned = [Bytes::ZERO; STRIDE];
@@ -320,6 +358,9 @@ impl Decoder {
     }
 
     /// Packs the decoded bits into `bytes`.
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     fn hard_bits(&mut self, bytes: &mut [u8]) {
         let Code { z, .. } = self.code;
         let bits = kernel::flat_mut(&mut self.bits);
@@ -347,8 +388,12 @@ impl Default for Decoder {
     }
 }
 
-/// Writes the copy of the first values after the end of a ring.
-#[inline(always)]
+/// Writes the copy of the first values after the end of a ring. Inlined
+/// everywhere but on the ESP32-S3, where it lives in fast memory of its own.
+#[cfg_attr(not(all(feature = "esp32s3", target_arch = "xtensa")), inline(always))]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
 fn close(column: &mut Column, span: usize) {
     if span % 16 == 0 {
         column[span / 16] = column[0];
@@ -434,7 +479,13 @@ pub fn encode(code: Code, message: &[u8], version: Redundancy, count: usize, sen
     // In the sum of the first four rows all parity columns but the first
     // cancel out, and of its three entries two are equal.
     let entry = |row: usize| code.edges(row).find(|e| e.1 == MESSAGE).map_or(0, |e| e.2);
-    let single = if entry(0) == entry(2) { entry(3) } else if entry(0) == entry(3) { entry(2) } else { entry(0) };
+    let single = if entry(0) == entry(2) {
+        entry(3)
+    } else if entry(0) == entry(3) {
+        entry(2)
+    } else {
+        entry(0)
+    };
     let mut sum = Half::default();
     (0..4).for_each(|row| add(&mut sum, word, row, MESSAGE));
     let mut first = Half::default();

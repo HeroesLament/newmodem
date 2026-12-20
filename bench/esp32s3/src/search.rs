@@ -19,7 +19,7 @@ pub fn run(mhz: u32) {
     report("cell search, 2.5 ms recording", cycles, mhz);
 
     let x = Symbol(*RECORDING[7_868..].first_chunk().unwrap());
-    let (_, cycles) = timed(|| fft::forward_portable(black_box(&mut x.clone())));
+    let (_, cycles) = timed(|| fft::forward_portable(black_box(&mut x.clone()), 512));
     report("512-point FFT, plain Rust", cycles, mhz);
     let (_, cycles) = timed(|| fft::forward_both_ways(black_box(&mut x.clone()), true));
     report("512-point FFT, assembly", cycles, mhz);

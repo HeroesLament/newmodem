@@ -5,7 +5,17 @@ run time, no dependencies. Runs on a PC and on an ESP32-S3.
 
 **What works and what does not: [Are we 5G yet?](ARE_WE_5G_YET.md)** In short:
 it registers and pings against an OCUDU cell, in simulation and, on an ESP32-S3
-with its own radio, over the air.
+with its own radio, over the air, and hands over between two cells on the
+cell's order, from its own measurement reports.
+
+## newmodem and NoModem
+
+[NoModem](https://github.com/jonathanmuller/NoModem) showed that the
+ESP32-S3's Wi-Fi radio can record and play raw samples, and used it as an LTE
+phone. newmodem takes the same idea to 5G NR. It is a separate implementation
+in Rust and shares no code with NoModem (AGPL-3.0) or esp-sdr (GPL-3.0); only
+facts about the hardware were learnt from them. See
+[THIRD_PARTY.md](THIRD_PARTY.md).
 
 ## What is in it
 
@@ -54,6 +64,36 @@ cargo +esp build --release --target xtensa-esp32s3-none-elf \
   -Zbuild-std=core --features esp32s3                    # for the ESP32-S3
 ```
 
+## The firmware
+
+`firmware/` is newmodem for an ESP32-S3 board with 16 MB of flash and PSRAM.
+It was developed on a Waveshare ESP32-S3 industrial controller; any ESP32-S3
+with an antenna on its Wi-Fi port should do. The Espressif Rust
+toolchain (`espup`) is needed.
+
+The SIM card is built in, from `NEWMODEM_SIM`: the identity (IMSI), the key
+and the OPc, separated by spaces, key and OPc in hex. Without it the board
+waits for orders over USB (`newmodem board`).
+
+```sh
+cd firmware
+NEWMODEM_SIM="001010000000001 <K> <OPc>" ./flash.sh /dev/cu.usbmodem1101
+```
+
+`flash.sh` writes the ESP-IDF bootloader and partition table in this directory
+with the program. Back up the board's flash first.
+
+The cell it expects: 5 MHz, 15 kHz subcarriers, TDD with one uplink slot in
+five; tested on band n53. [Are we 5G yet?](ARE_WE_5G_YET.md) lists what is
+and is not supported.
+
+## Lab tools
+
+`src/bin` also holds tools for the author's test setup: `air` (recordings and
+the board over USB), `nrwatch` (OCUDU metrics) and `refcheck` (timing and
+frequency of two cells in a recording). The scripts in `firmware/` drive
+LibreSDR boards running nervezynq and are there as examples.
+
 ## Before you transmit
 
 This is an experiment. Sending on a band takes a licence or a shielded room.
@@ -62,11 +102,8 @@ This is an experiment. Sending on a band takes a licence or a shielded room.
 
 [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
 
-How the ESP32-S3's Wi-Fi hardware records and plays plain samples is not
-documented by Espressif. Where the registers are, and what they do, was learnt
-from the `esp_sdr` component of [NoModem](https://github.com/jonathanmuller/NoModem);
-no code of it is in here.
-
-The constants are those of the 3GPP specifications. Those for the polar codes,
-the preambles and the PUCCH were taken from OCUDU's copy of them
-(BSD-3-Clause-Open-MPI).
+Third-party material and what was learnt from other projects:
+[THIRD_PARTY.md](THIRD_PARTY.md). In short: three 3GPP tables were transcribed
+from OCUDU (BSD-3-Clause-Open-MPI, `LICENSES/`), the firmware ships Espressif's
+ESP-IDF bootloader (Apache-2.0), and the ESP32-S3 sample engine's registers
+were learnt from NoModem's `esp_sdr`, with no code taken.

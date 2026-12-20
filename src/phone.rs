@@ -176,7 +176,17 @@ impl<'m, R: Radio> Phone<'m, R> {
         let region = Region::new(&cell, ssb_offset).ok_or(Error::Unsupported(Unsupported::Region))?;
         let message = receiver.sib1(&mut self.radio, at, &cell, &region, centre_hz)?.ok_or(Error::NoSib1)?;
         let sib1 = Sib1::parse(message.bytes()).map_err(|_| Error::NoSib1)?;
-        Ok(Camped { radio: &mut self.radio, receiver, search, carrier: self.carrier, session, cell, region, sib1, next: None })
+        Ok(Camped {
+            radio: &mut self.radio,
+            receiver,
+            search,
+            carrier: self.carrier,
+            session,
+            cell,
+            region,
+            sib1,
+            next: None,
+        })
     }
 }
 
@@ -192,7 +202,11 @@ const TRIES: usize = 6;
 const FAR_HZ: i32 = 700;
 
 /// Finds a cell and tunes to it.
-fn find<R: Radio>(radio: &mut R, receiver: &mut Receiver, search: &mut Search) -> Result<Option<(SampleTime, Cell)>, R::Error> {
+fn find<R: Radio>(
+    radio: &mut R,
+    receiver: &mut Receiver,
+    search: &mut Search,
+) -> Result<Option<(SampleTime, Cell)>, R::Error> {
     // Where it was the last time comes first. Something else on the air may
     // cover the cell for a while, so it is looked for more than once anywhere.
     let tries = if radio.tune(radio.offset_hz())? { 1 } else { TRIES };
@@ -292,9 +306,8 @@ impl<'p, R: Radio> Camped<'p, R> {
             Outcome::Rejected => return Err(Error::Rejected),
         };
         let link = Link { region: &region, access: &access };
-        let new = Session::new(&link, address, advance, transaction, settings.bytes(), sim).map_err(|what| {
-            Error::Unsupported(what.map_or(Unsupported::Settings, Unsupported::Setting))
-        })?;
+        let new = Session::new(&link, address, advance, transaction, settings.bytes(), sim)
+            .map_err(|what| Error::Unsupported(what.map_or(Unsupported::Settings, Unsupported::Setting)))?;
         let next = Session::first_slot(receiver, radio);
         Ok(Connected { radio, receiver, search, carrier, session: session.insert(new), cell, region, access, next })
     }
@@ -357,7 +370,8 @@ impl<R: Radio> Connected<'_, R> {
         let mut found = None;
         let mut offset_hz = 0;
         for _ in 0..MOVE_TRIES {
-            let Some((at, cell)) = self.receiver.find(self.radio, self.search, 1)?.filter(|(_, cell)| cell.pci.get() == pci)
+            let Some((at, cell)) =
+                self.receiver.find(self.radio, self.search, 1)?.filter(|(_, cell)| cell.pci.get() == pci)
             else {
                 continue;
             };
@@ -378,7 +392,8 @@ impl<R: Radio> Connected<'_, R> {
         // The cell is taken to be set up like the one before, except for who
         // it is: it does say how in its order, which is not read yet.
         let random = at.0 ^ (address as u64) << 20;
-        let advance = self.receiver.arrive(self.radio, &region, &self.access, random, address)?.ok_or(Error::NoAnswer)?;
+        let advance =
+            self.receiver.arrive(self.radio, &region, &self.access, random, address)?.ok_or(Error::NoAnswer)?;
         (self.cell, self.region) = (cell, region);
         let link = Link { region: &self.region, access: &self.access };
         self.session.arrived(&link, advance);

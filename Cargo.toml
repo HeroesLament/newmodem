@@ -7,7 +7,7 @@ authors = ["HeroesLament"]
 description = "5G NR for a small phone (UE): no_std waveforms, protocol stack and a phone on top, for microcontrollers and PCs."
 readme = "README.md"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/HeroesLament/nrwave-rs"
+repository = "https://github.com/HeroesLament/newmodem"
 categories = ["embedded", "no-std", "science"]
 keywords = ["5g", "nr", "modem", "radio", "dsp"]
 
@@ -22,6 +22,8 @@ default = []
 std = []
 # Vector instructions of the ESP32-S3. Needs its nightly toolchain.
 esp32s3 = []
+# Blocks of up to 1600 bits instead of 2400, in less memory.
+small-blocks = []
 # Simulated radio over ZeroMQ's wire protocol, and the command line tool.
 zmq = ["std"]
 
@@ -31,6 +33,14 @@ required-features = ["zmq"]
 
 [[bin]]
 name = "air"
+required-features = ["std"]
+
+[[bin]]
+name = "nrwatch"
+required-features = ["std"]
+
+[[bin]]
+name = "refcheck"
 required-features = ["std"]
 
 [profile.release]

@@ -7,7 +7,6 @@ use super::schema::{self, Tag, Value};
 use crate::phy::pucch::Place;
 use crate::phy::Pci;
 
-
 /// Asks for a connection to register with the network. `identity`, of which 39
 /// bits count, is any number that other phones are not likely to choose.
 pub fn setup_request(identity: u64) -> [u8; 6] {
@@ -102,7 +101,26 @@ pub struct Settings {
     pub data: Option<Data>,
     /// Asks for something this phone does not know.
     pub unsupported: Option<Tag>,
+    /// What to measure and when to report a better neighbour (event A3).
+    pub a3: Option<A3>,
 }
+
+/// Report a neighbour when it is better than the serving cell by `offset`
+/// (plus `hysteresis`) for `time_ms` (TS 38.331 event A3, on SS-RSRP).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct A3 {
+    /// The number to put in the report.
+    pub meas_id: u8,
+    /// In half decibels, -30 to 30.
+    pub offset: i8,
+    /// In half decibels, 0 to 30.
+    pub hysteresis: u8,
+    /// Time to trigger.
+    pub time_ms: u16,
+}
+
+/// Time to trigger, by its number in the message.
+const TRIGGER_MS: [u16; 16] = [0, 40, 64, 80, 100, 128, 160, 256, 320, 480, 512, 640, 1024, 1280, 2560, 5120];
 
 impl Settings {
     /// Nothing told yet, by cell `pci`.
@@ -117,6 +135,7 @@ impl Settings {
             weight: 0,
             data: None,
             unsupported: None,
+            a3: None,
         }
     }
 
@@ -229,7 +248,8 @@ impl Settings {
                 Tag::ChannelGroup if for_data => {
                     channel.group = v as u8;
                     let old = self.data.unwrap_or_default();
-                    self.data = Some(Data { bearer: old.bearer, packet_width: old.packet_width, class: old.class, ..channel });
+                    self.data =
+                        Some(Data { bearer: old.bearer, packet_width: old.packet_width, class: old.class, ..channel });
                 }
                 _ => {}
             }
@@ -275,10 +295,29 @@ impl Command {
         let mut group = None;
         let mut data = None;
         let mut hop = None;
+        // Report settings with event A3, by their number, and the number of
+        // the setting being read; then the measurement that uses it.
+        let mut a3: Option<(u8, A3)> = None;
+        let (mut report, mut meas_id) = (0u8, 0u8);
         schema::read(&mut Reader::new(message), schema::MESSAGE, &mut |tag, value| {
             let v = value.number();
+            let low = v as u32;
             match (tag, value) {
-                (Tag::Reconfiguration | Tag::Release | Tag::Security | Tag::Information | Tag::Enquiry, _) => kind = Some(tag),
+                (Tag::ReportConfig, _) => report = low as u8 + 1,
+                (Tag::EventA3, _) => a3 = Some((report, A3 { meas_id: 0, offset: 0, hysteresis: 0, time_ms: 0 })),
+                (Tag::A3Offset, _) => _ = a3.as_mut().map(|(_, e)| e.offset = low as i8 - 30),
+                (Tag::A3Hysteresis, _) => _ = a3.as_mut().map(|(_, e)| e.hysteresis = low as u8),
+                (Tag::A3Time, _) => _ = a3.as_mut().map(|(_, e)| e.time_ms = TRIGGER_MS[low as usize % 16]),
+                (Tag::MeasId, _) => meas_id = low as u8 + 1,
+                (Tag::MeasIdReport, _) => {
+                    if let Some((r, e)) = a3.as_mut().filter(|(r, _)| *r == low as u8 + 1) {
+                        let _ = r;
+                        e.meas_id = meas_id;
+                    }
+                }
+                (Tag::Reconfiguration | Tag::Release | Tag::Security | Tag::Information | Tag::Enquiry, _) => {
+                    kind = Some(tag)
+                }
                 (Tag::Transaction, _) => transaction = v as u8,
                 (Tag::Ciphering, _) => cipher = v as u8,
                 (Tag::Integrity, _) => integrity = v as u8,
@@ -307,6 +346,9 @@ impl Command {
                 _ => {}
             }
         })?;
+        if let Some((_, e)) = a3.filter(|(_, e)| e.meas_id != 0) {
+            settings.a3 = Some(e);
+        }
         if let Some(d) = data {
             let old = settings.data.unwrap_or_default();
             settings.data = Some(Data { channel: old.channel, group: old.group, link_width: old.link_width, ..d });
@@ -329,6 +371,7 @@ impl Command {
 }
 
 /// Kinds of messages from a phone with a connection.
+const MEASURED: u64 = 0;
 const RECONFIGURED: u64 = 1;
 const SET_UP: u64 = 2;
 const SECURED: u64 = 5;
@@ -339,7 +382,14 @@ const CAPABILITIES: u64 = 9;
 pub fn setup_complete(transaction: u8, message: &[u8]) -> Packet {
     // The first network of the cell; none of the six parts that may
     // be there.
-    Writer::default().number(SET_UP, 5).number(transaction as u64, 2).number(0, 1).number(0, 6).number(0, 4).bytes(message).finish()
+    Writer::default()
+        .number(SET_UP, 5)
+        .number(transaction as u64, 2)
+        .number(0, 1)
+        .number(0, 6)
+        .number(0, 4)
+        .bytes(message)
+        .finish()
 }
 
 /// Answers [`Command::Secure`].
@@ -355,6 +405,43 @@ pub fn reconfigured(transaction: u8) -> Packet {
 /// Carries a `message` to the network.
 pub fn information(message: &[u8]) -> Packet {
     Writer::default().number(INFORMATION, 5).number(0, 1).number(0b100, 3).bytes(message).finish()
+}
+
+/// A cell as measured: its identity and SS-RSRP on the report's scale
+/// (TS 38.133: 0 is below -156 dBm, then one step a decibel up to 127).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Measured {
+    /// Identity of the cell.
+    pub pci: u16,
+    /// 0 to 127.
+    pub rsrp: u8,
+}
+
+/// Reports measurement `meas_id`: the serving cell and up to eight
+/// neighbours, best first (TS 38.331 MeasurementReport).
+pub fn measurement_report(meas_id: u8, serving: Measured, neighbours: &[Measured]) -> Packet {
+    // One cell: its identity, then results for the cell as a whole, from the
+    // synchronization blocks, of which only RSRP.
+    fn cell(w: &mut Writer, c: Measured) {
+        w.number(0, 1).number(1, 1).number(u64::from(c.pci), 10);
+        w.number(0, 1).number(0b10, 2).number(0b100, 3).number(u64::from(c.rsrp.min(127)), 7);
+    }
+    let neighbours = &neighbours[..neighbours.len().min(8)];
+    let mut w = Writer::default();
+    // The message, its only form, and nothing after the results.
+    w.number(MEASURED, 5).number(0, 1).number(0, 2);
+    // Results: no extensions, neighbours or not, which measurement.
+    w.number(0, 1).number(u64::from(!neighbours.is_empty()), 1).number(u64::from(meas_id.max(1) - 1), 6);
+    // One serving cell, with no best neighbour named in it.
+    w.number(0, 5).number(0, 1).number(0, 1).number(0, 5);
+    cell(&mut w, serving);
+    if !neighbours.is_empty() {
+        w.number(0, 1).number(neighbours.len() as u64 - 1, 3);
+        for &n in neighbours {
+            cell(&mut w, n);
+        }
+    }
+    w.finish()
 }
 
 /// Answers [`Command::Enquiry`]: a phone of release 15 for band 53 that can do
@@ -418,5 +505,21 @@ mod tests {
         assert_eq!(s.unsupported, None);
         // Answers are scrambled for the new cell.
         assert_eq!(s.answer_at(0).map(|p| p.id), Some(2));
+    }
+
+    #[test]
+    fn a3_settings_in_an_order_to_move() {
+        let message = bytes(include_str!("../../tests/data/handover.hex").trim());
+        let mut s = Settings::new(Pci::new(1).unwrap());
+        Command::parse(&message, &mut s).unwrap();
+        assert_eq!(s.a3, Some(A3 { meas_id: 2, offset: 6, hysteresis: 0, time_ms: 100 }));
+    }
+
+    #[test]
+    fn a_measurement_report() {
+        let r = measurement_report(2, Measured { pci: 1, rsrp: 60 }, &[Measured { pci: 2, rsrp: 70 }]);
+        // Checked against pycrate's 38.331 decoder: measId 2, serving PCI 1 at
+        // 60, neighbour PCI 2 at 70, both from SSB results.
+        assert_eq!(format!("{r:?}"), "004100040151e020129180");
     }
 }

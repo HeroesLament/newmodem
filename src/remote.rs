@@ -13,10 +13,10 @@
 //! | `S` | SIM card: identity (15 digits), key, OPc, and an address to ping (4 bytes) |
 
 use crate::crypto::aes::Block;
-use crate::stack::nas::Sim;
-use crate::radio::{Radio, Sample, SampleTime};
 #[cfg(any(test, feature = "std"))]
 use crate::radio::MAX_BURST;
+use crate::radio::{Radio, Sample, SampleTime};
+use crate::stack::nas::Sim;
 
 /// Comes before each request.
 pub const MARK: u8 = 0xff;
@@ -119,7 +119,11 @@ impl<L: Line> RemoteRadio<L> {
     fn confirm(&mut self, at: SampleTime) -> Result<(), Error<L::Error>> {
         let mut status = [0];
         self.line.read(&mut status)?;
-        if status == [0] { Ok(()) } else { Err(Error::Refused(at)) }
+        if status == [0] {
+            Ok(())
+        } else {
+            Err(Error::Refused(at))
+        }
     }
 }
 

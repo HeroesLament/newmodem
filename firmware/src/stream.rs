@@ -138,7 +138,8 @@ pub fn started() -> u64 {
 /// longest time.
 pub fn load() -> (u32, u32, [(u32, u32); STEPS]) {
     let count = COUNT.swap(0, Ordering::Relaxed).max(1);
-    let steps = core::array::from_fn(|i| (SUMS[i].swap(0, Ordering::Relaxed) / count, PEAKS[i].swap(0, Ordering::Relaxed)));
+    let steps =
+        core::array::from_fn(|i| (SUMS[i].swap(0, Ordering::Relaxed) / count, PEAKS[i].swap(0, Ordering::Relaxed)));
     (SLOWEST.swap(0, Ordering::Relaxed), MISSED.swap(0, Ordering::Relaxed), steps)
 }
 
@@ -362,7 +363,8 @@ impl Copier {
             let count = bytes.div_ceil(PART);
             for (i, part) in list[..count].iter_mut().enumerate() {
                 let size = (bytes - i * PART).min(PART) as u32;
-                let (flags, next) = if i + 1 == count { (0b11, 0) } else { (0b10, first + (i + 1) * size_of::<Part>()) };
+                let (flags, next) =
+                    if i + 1 == count { (0b11, 0) } else { (0b10, first + (i + 1) * size_of::<Part>()) };
                 *part = Part([flags << 30 | size | size << 12, (place + i * PART) as u32, next as u32]);
             }
         }

@@ -27,7 +27,13 @@ const MS: u64 = 16_000;
 /// # Safety
 /// `ring` has to be the one given to [`stream::run`].
 #[inline(never)]
-pub unsafe fn camp(receiver: &mut Receiver, ring: *const Sample, memory: &mut Memory, rounds: u8, mut alive: impl FnMut()) {
+pub unsafe fn camp(
+    receiver: &mut Receiver,
+    ring: *const Sample,
+    memory: &mut Memory,
+    rounds: u8,
+    mut alive: impl FnMut(),
+) {
     // SAFETY: promised to this function.
     let radio = unsafe { Own::new(receiver, ring, CRYSTAL_KHZ, &mut alive) };
     let mut phone = Phone::new(radio, memory, CARRIER);
@@ -69,11 +75,16 @@ pub unsafe fn camp(receiver: &mut Receiver, ring: *const Sample, memory: &mut Me
         }
     }
     let _ = write!(Usb, "{} bytes of stack left\r\n", crate::stack_left());
-    let _ = write!(Usb, "camped {heard} of {rounds} times, after {} ms, {slowest} at worst\r\nEND\r\n", all.checked_div(heard).unwrap_or(0));
+    let _ = write!(
+        Usb,
+        "camped {heard} of {rounds} times, after {} ms, {slowest} at worst\r\nEND\r\n",
+        all.checked_div(heard).unwrap_or(0)
+    );
 }
 
-/// Power step of the transmitter. The cell is in the same room.
-const POWER: u32 = 0;
+/// Power step of the transmitter to start with, 0 to 7. The cell asks for
+/// more or less from there.
+const POWER: u32 = 7;
 
 /// Registers and pings over the air. The PC at the other end of the USB port
 /// has the SIM card: `newmodem board PORT SIM ADDRESS`.
@@ -103,11 +114,129 @@ pub unsafe fn register(receiver: &mut Receiver, ring: *const Sample, memory: &mu
 pub static LONG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 const STAY: u64 = 14_000;
 
+/// The SIM card that the firmware was built with, if any: identity, key and
+/// operator's key as in the file for `newmodem ping`, in NEWMODEM_SIM. With it
+/// the board goes on the air by itself, see [`walk`].
+const CARD: Option<&str> = option_env!("NEWMODEM_SIM");
+/// Whom it pings then: the network's own end of the session.
+const THERE: [u8; 4] = [10, 45, 0, 1];
+
+/// The card the firmware was built with.
+fn card() -> Option<Sim> {
+    let mut parts = CARD?.split_whitespace();
+    let identity = parts.next()?;
+    let mut key = || Some(u128::from_str_radix(parts.next()?, 16).ok()?.to_be_bytes());
+    Sim::new(identity, key()?, key()?)
+}
+
+/// True if the firmware can go on the air by itself.
+pub fn has_card() -> bool {
+    card().is_some()
+}
+
+/// Registers with the card the firmware was built with, stays and pings, and
+/// starts again whenever the connection is lost, for ever. For a board on a
+/// battery, with nobody at the USB port: what it says there is for whoever
+/// listens anyway.
+///
+/// # Safety
+/// `ring` has to be the one given to [`stream::run`].
+#[inline(never)]
+pub unsafe fn walk(receiver: &mut Receiver, ring: *const Sample, memory: &mut Memory, mut alive: impl FnMut()) -> ! {
+    let Some(sim) = card() else { loop {} };
+    WALKING.store(true, core::sync::atomic::Ordering::Relaxed);
+    nrwave::ue::tally::clock(|| (clock() - stream::started()) * 12 / 25);
+    play::set_step(POWER);
+    // One radio and one phone for good, as for the tries of an order: the
+    // radio is started once, and every new try begins with a search.
+    // SAFETY: promised to this function.
+    let radio = unsafe { Own::new(receiver, ring, CRYSTAL_KHZ, &mut alive) };
+    let mut phone = Phone::new(radio, memory, CARRIER);
+    loop {
+        // On a battery nothing is said; plugged in again, it is.
+        crate::usb::look_for_host();
+        match once(&mut phone, sim.clone(), THERE) {
+            Ok(_) => {}
+            Err(e) => _ = write!(Usb, "lost: {e:?}\r\n"),
+        }
+    }
+}
+
+/// One line of everything counted so far, for whoever reads the port: names
+/// and numbers, as `ORACLE name=number ...`. See [`nrwave::ue::tally`].
+fn oracle(time: u64, ping: u16, took: u64) {
+    use nrwave::ue::tally;
+    let (counts, tightest) = tally::read();
+    let step = play::step();
+    let _ = write!(Usb, "ORACLE ms={time} ping={ping} took_ms={took} step={step}");
+    for (name, count) in tally::NAMES.iter().zip(counts) {
+        let _ = write!(Usb, " {name}={count}");
+    }
+    // In microseconds, at 7.68 samples each.
+    let (latest, advance, asked) = tally::gauges();
+    let us = |samples: i32| samples as i64 * 1_000 / 7_680;
+    let _ = write!(Usb, " tightest_us={} latest_us={} advance={advance} asked={asked}", us(tightest), us(latest));
+    for (name, samples) in ["hear", "fetch", "due", "say", "rest", "read"].iter().zip(tally::steps()) {
+        let _ = write!(Usb, " {name}_us={}", us(samples as i32));
+    }
+    let _ = write!(Usb, " tpc={:?} ldpc={:?}", tally::commands(), tally::decoded());
+    // Cell levels for event A3, in dB on the receiver's scale.
+    let (serving, neighbour, reports) = tally::measurements();
+    let db = |q: i32| q as f32 / 4.0;
+    match (serving, neighbour) {
+        (Some(s), Some((pci, n))) => {
+            _ = write!(Usb, " meas=serving:{:.1},pci{pci}:{:.1},diff:{:.1}", db(s), db(n), db(n - s))
+        }
+        (Some(s), None) => _ = write!(Usb, " meas=serving:{:.1}", db(s)),
+        _ => {}
+    }
+    let _ = write!(Usb, " reports={reports}");
+    let (serving, neighbour, lead) = tally::raw_ranges();
+    if let Some((lo, hi)) = serving {
+        let _ = write!(Usb, " raw_s={:.1}..{:.1}", db(lo), db(hi));
+    }
+    if let Some((lo, hi)) = neighbour {
+        let _ = write!(Usb, " raw_n={:.1}..{:.1}", db(lo), db(hi));
+    }
+    if let Some(lead) = lead {
+        let _ = write!(Usb, " lead={:.1}", db(lead));
+    }
+    // Slots with nothing for the phone, with a permission and with a block:
+    // how many, and what each step took on average.
+    for (name, (count, means)) in ["idle", "grant", "block"].iter().zip(tally::kinds()) {
+        let _ = write!(Usb, " {name}={count}");
+        for mean in means {
+            let _ = write!(Usb, "/{}", us(mean as i32));
+        }
+    }
+    let _ = write!(Usb, "\r\n");
+    // What led to an answer that was too late, once it has been caught.
+    let mut first = true;
+    tally::dump(|what, number, time| {
+        let _ = write!(Usb, "{}{}{number}@{time}", if first { "TRACE " } else { " " }, what as char);
+        first = false;
+    });
+    if !first {
+        let _ = write!(Usb, "\r\n");
+    }
+}
+
+/// Goes through the power steps while connected, for measuring them.
+const SWEEP: bool = false;
+/// Stays for ever, with a ping every [`WALK_PAUSE`] slots.
+static WALKING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const WALK_PAUSE: u64 = 100;
+
 /// Calls that are made before giving up.
 const TRIES: u32 = 4;
 
 #[inline(never)]
-fn on_air<F: FnMut()>(radio: Own<'_, F>, memory: &mut Memory, sim: Sim, there: [u8; 4]) -> Result<(), phone::Error<Trouble>> {
+fn on_air<F: FnMut()>(
+    radio: Own<'_, F>,
+    memory: &mut Memory,
+    sim: Sim,
+    there: [u8; 4],
+) -> Result<(), phone::Error<Trouble>> {
     let mut phone = Phone::new(radio, memory, CARRIER);
     let mut last = Ok(());
     for attempt in 1..=TRIES {
@@ -125,21 +254,46 @@ fn on_air<F: FnMut()>(radio: Own<'_, F>, memory: &mut Memory, sim: Sim, there: [
 
 /// Finds the cell, registers and pings. True if any ping came back.
 #[inline(never)]
-fn once<F: FnMut()>(phone: &mut Phone<'_, Own<'_, F>>, sim: Sim, there: [u8; 4]) -> Result<bool, phone::Error<Trouble>> {
-    let mut camped = phone.camp()?;
+fn once<F: FnMut()>(
+    phone: &mut Phone<'_, Own<'_, F>>,
+    sim: Sim,
+    there: [u8; 4],
+) -> Result<bool, phone::Error<Trouble>> {
+    let camped = phone.camp()?;
     let sib1 = camped.sib1();
     let _ = write!(Usb, "cell {}, network {}, gNB {}\r\n", camped.cell().pci.get(), sib1.plmn, sib1.cell >> 14);
     let identity = (peek(0x6003_507c) as u64) << 32 | clock() & 0xffff_ffff;
     let mut connected = camped.connect(sim, identity)?;
     let _ = write!(Usb, "CONNECTED as {:#06x}\r\n", connected.cell_address());
+    let walking = WALKING.load(core::sync::atomic::Ordering::Relaxed);
+    let mut last = (0, 0);
     let mut tell = |time: u64, news: News| match news {
+        // On its own it says what it counted every five seconds, in one
+        // line, and not every ping: writing takes time that the phone needs.
+        News::Back(i, took) if walking => last = (i, took),
+        News::Tick => {
+            oracle(time, last.0, last.1);
+            // To find out what each power step is worth: the next one every
+            // ten seconds, from the weakest up, and round again.
+            if SWEEP {
+                let step = (time as u32 / 10_000) % crate::radio::POWER_STEPS;
+                play::set_step(step);
+            }
+        }
         News::Back(i, took) => _ = write!(Usb, "  {time} ms: PING {i} CAME BACK after {took} ms\r\n"),
         News::Event(event) => _ = write!(Usb, "  {time} ms: {event:?}\r\n"),
     };
-    let back = if LONG.load(core::sync::atomic::Ordering::Relaxed) {
+    let back = if WALKING.load(core::sync::atomic::Ordering::Relaxed) {
+        trial::stay(&mut connected, there, u64::MAX, WALK_PAUSE, &mut tell)?.1
+    } else if LONG.load(core::sync::atomic::Ordering::Relaxed) {
         // Long enough to be sent to another cell meanwhile.
         let (sent, back) = trial::stay(&mut connected, there, STAY, 250, &mut tell)?;
-        let _ = write!(Usb, "{back} of {sent} pings came back, at the end as {:#06x} in cell {}\r\n", connected.cell_address(), connected.cell().pci.get());
+        let _ = write!(
+            Usb,
+            "{back} of {sent} pings came back, at the end as {:#06x} in cell {}\r\n",
+            connected.cell_address(),
+            connected.cell().pci.get()
+        );
         back
     } else {
         let back = trial::run(&mut connected, there, 4_000, &mut tell)?;
@@ -148,7 +302,10 @@ fn once<F: FnMut()>(phone: &mut Phone<'_, Own<'_, F>>, sim: Sim, there: [u8; 4])
     };
     for (what, (count, spent)) in ["nothing", "a permission", "a block"].iter().zip(connected.spent()) {
         let each = spent.map(|s| s as u64 * 1_000 / 7_680 / count.max(1) as u64);
-        let _ = write!(Usb, "{count} slots with {what}, us each (hear, fetch, due, say, of it fill, rest, read): {each:?}\r\n");
+        let _ = write!(
+            Usb,
+            "{count} slots with {what}, us each (hear, fetch, due, say, of it fill, rest, read): {each:?}\r\n"
+        );
     }
     connected.linger(10)?;
     Ok(back > 0)
@@ -175,8 +332,8 @@ pub unsafe fn beacon(receiver: &mut Receiver, ring: *const Sample, step: u8, cou
     let mut radio = unsafe { Own::new(receiver, ring, CRYSTAL_KHZ, &mut alive) };
     let burst = if kind == 2 {
         use nrwave::phy::{grid::Tuning, pucch, uplink::Modulator};
-        let place = pucch::Place::common(1, 0, nrwave::phy::Pci::new(1).expect("small"), None).expect("set 1");
-        let mut modulator = Modulator::new(burst, Tuning { centre_hz: 2_489_000_000, offset_hz: 0 });
+        let place = pucch::Place::common(1, 0, nrwave::phy::Pci::new(1).expect("small"), None, 25).expect("set 1");
+        let mut modulator = Modulator::new(burst, Tuning::new(2_489_000_000, 0));
         place.write(7, pucch::Report { answers: &[true], request: false }, &mut modulator);
         &mut burst[SLOT - 1_096..]
     } else {
@@ -283,6 +440,7 @@ fn call(mut radio: Timed, memory: &mut Memory) -> Result<(), phone::Error<Error<
     let back = trial::run(&mut connected, there, 5_000, &mut |time, news| match news {
         News::Back(i, took) => _ = write!(Usb, "  {time} ms: PING {i} CAME BACK after {took} ms\r\n"),
         News::Event(event) => _ = write!(Usb, "  {time} ms: {event:?}\r\n"),
+        News::Tick => {}
     })?;
     connected.radio().finish();
     let _ = write!(Usb, "{back} of {} pings came back, {} bytes of stack left\r\n", trial::PINGS, crate::stack_left());
@@ -337,7 +495,13 @@ impl Timed {
 
     fn finish(&mut self) {
         let ms = |ticks| Ms(ticks);
-        let _ = write!(Usb, "  {}: computed {}, recordings waited up to {}", self.name, ms(self.computed as i64), ms(self.waited));
+        let _ = write!(
+            Usb,
+            "  {}: computed {}, recordings waited up to {}",
+            self.name,
+            ms(self.computed as i64),
+            ms(self.waited)
+        );
         if self.spare < i64::MAX {
             let _ = write!(Usb, ", {} bursts late, time to spare {}", self.late, ms(self.spare));
         }

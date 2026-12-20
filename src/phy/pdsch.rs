@@ -1,14 +1,15 @@
 //! Downlink data channel: TS 38.211 section 7.3.1 and TS 38.214 section 5.1.
 
-use super::grid::{descramble, signs, soft_shift, symbol_start, Row, Slot, Span, BLOCKS};
 use super::gold::Gold;
+use super::grid::{descramble, signs, soft_shift, symbol_start, Row, Slot, Span};
 use super::kernel::{self, Bytes, Lanes};
 use super::ldpc::{Code, Decoder, Kept, Redundancy};
-use super::pbch::DmrsPosition;
 use super::math::angle;
-use super::track::{Measured, Miss};
-use super::{parts, vectors, vectors_mut, EARLY, FFT_SIZE, SAMPLE_RATE_HZ};
+use super::pbch::DmrsPosition;
 use super::pdcch::{Announcement, Region, Rnti, REGION_BLOCKS};
+use super::track::{Measured, Miss};
+use super::waveform::MAX_BLOCKS;
+use super::{parts, vectors, vectors_mut, Waveform, EARLY};
 use crate::radio::Sample;
 
 /// Rounds of decoding with all checks before giving up. More would seldom
@@ -113,6 +114,9 @@ impl Block {
     /// # Panics
     /// If `message` is shorter than [`bytes`](Self::bytes).
     #[allow(clippy::too_many_arguments)]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
     pub fn receive(
         &self,
         slot: &Slot,
@@ -130,7 +134,7 @@ impl Block {
         // with the channel.
         let skip = if rnti == Rnti::SYSTEM { 0 } else { region.first() };
         let data = (self.span.start..self.span.start + self.span.symbols).filter(|l| !pilots.clone().any(|p| p == *l));
-        let blocks = (0..region.channel).filter(|&b| self.holds(b)).fold(0u32, |all, b| all | 1 << b);
+        let blocks = (0..region.channel).filter(|&b| self.holds(b)).fold(0 as Mask, |all, b| all | 1 << b);
 
         // Blocks in a row can be read where they are.
         let together = !self.place.spread;
@@ -149,9 +153,10 @@ impl Block {
                 Some((l, Channel::new(slot.row(l), region.first(), blocks, signs(number, l, id, skip))))
             })
         };
+        crate::ue::tally::mark(b'c', 0);
         let mut gathered = Row::ZERO;
         // One vector more than needed, as the last steps work on two at once.
-        let mut soft = [Bytes::ZERO; 24 * BLOCKS / 16 + 2];
+        let mut soft = [Bytes::ZERO; 24 * MAX_BLOCKS / 16 + 2];
         let (mut first, mut second) = ([Bytes::ZERO; SPLIT], [Bytes::ZERO; SPLIT]);
         let mut demap = |l: usize, soft: &mut [Bytes]| {
             let (near, channel) = best(&channels, l)?;
@@ -187,6 +192,7 @@ impl Block {
                 least = least.min(*noise);
             }
         }
+        crate::ue::tally::mark(b'n', 0);
         // An earlier transmission may have been clearer, or less so.
         let mut reference = least;
         decoder.resume(kept, |before| {
@@ -214,18 +220,23 @@ impl Block {
         let coded = &mut coded[..self.bytes() + 2];
         decoder.keep(kept, reference);
         let good = decoder.decode(ROUNDS, coded);
+        crate::ue::tally::mark(b'l', good as u32);
         if good {
             kept.clear();
         }
         message[..self.bytes()].copy_from_slice(&coded[..self.bytes()]);
-        good.then(|| miss(&channels, self.place.blocks))
+        good.then(|| miss(&channels, self.place.blocks, region.wave))
     }
 }
 
 /// How far the receiver was off, from what the channel did over the reference
 /// symbols of a block, and over its subcarriers. `None` if interference covered
 /// them all; the block may have been read with help of earlier ones.
-fn miss(channels: &[Option<(usize, Channel)>; 3], blocks: usize) -> Miss {
+// Once for each block read, so it stays out of the fast memory that
+// [`Block::receive`] is kept in on the ESP32-S3.
+#[inline(never)]
+fn miss(channels: &[Option<(usize, Channel)>; 3], blocks: usize, wave: Waveform) -> Miss {
+    let wave = wave.fixed();
     let used = 12 * blocks;
     // Noise against signal, in 256ths.
     let noise = |c: &Channel| ((c.noise << 8) / c.power.max(1)) as i64;
@@ -247,7 +258,7 @@ fn miss(channels: &[Option<(usize, Channel)>; 3], blocks: usize) -> Miss {
             }
         }
         // A whole turn would be half a symbol.
-        (angle(sum.0 as i64, sum.1 as i64) as i64 * (FFT_SIZE as i64 * 128)) >> 32
+        (angle(sum.0 as i64, sum.1 as i64) as i64 * (wave.fft() as i64 * 128)) >> 32
     };
     let blocks = blocks as i64;
     // In a block the noise of the references between cancels, but for its
@@ -268,12 +279,13 @@ fn miss(channels: &[Option<(usize, Channel)>; 3], blocks: usize) -> Miss {
         symbols += 1;
         before = next;
     }
-    let time = (symbol_start(before.0) - symbol_start(first.0)) as i64;
+    let time = (symbol_start(wave, before.0) - symbol_start(wave, first.0)) as i64;
     let frequency = (time > 0).then(|| {
         // Hertz for a radian.
-        let radian = SAMPLE_RATE_HZ as i64 * 100 / 628 / time;
+        let rate = wave.sample_rate_hz() as i64;
+        let radian = rate * 100 / 628 / time;
         Measured {
-            value: ((turns / time * (SAMPLE_RATE_HZ as i64 / 256)) >> 20) as i32,
+            value: ((turns / time * (rate / 256)) >> 20) as i32,
             variance: ((noise(&first.1) + noise(&before.1)) * radian * radian / (12 * blocks)) as i32,
         }
     });
@@ -284,7 +296,7 @@ fn miss(channels: &[Option<(usize, Channel)>; 3], blocks: usize) -> Miss {
 
 /// Vectors of soft bits whose noise is measured together: 32 subcarriers.
 const PIECE: usize = 4;
-const PIECES: usize = (24 * BLOCKS).div_ceil(16 * PIECE);
+const PIECES: usize = (24 * MAX_BLOCKS).div_ceil(16 * PIECE);
 /// The weight of the least noisy bits.
 const WHOLE: u32 = 64;
 /// Noise of bits that tell nothing.
@@ -311,8 +323,8 @@ fn best(channels: &[Option<(usize, Channel)>], l: usize) -> Option<(usize, &Chan
 }
 
 /// Puts the subcarriers of `blocks`, one bit for each, next to each other.
-fn gather(row: &Row, first: usize, blocks: u32, out: &mut Row) {
-    let used = (0..BLOCKS).filter(|b| blocks >> b & 1 == 1);
+fn gather(row: &Row, first: usize, blocks: Mask, out: &mut Row) {
+    let used = (0..MAX_BLOCKS).filter(|b| blocks >> b & 1 == 1);
     for (to, b) in out.0.chunks_exact_mut(12).zip(used) {
         to.copy_from_slice(&row.0[first + 12 * b..first + 12 * b + 12]);
     }
@@ -330,7 +342,10 @@ struct Channel {
 impl Channel {
     /// Works it out from a reference symbol. The references are the even
     /// subcarriers; what lies between gets the mean of its neighbours.
-    fn new(row: &Row, first: usize, blocks: u32, signs: [u8; PILOTS / 4]) -> Self {
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(unsafe_code))]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), link_section = ".rwtext.hot")]
+    #[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), inline(never))]
+    fn new(row: &Row, first: usize, blocks: Mask, signs: [u8; PILOTS / 4]) -> Self {
         // The sequence covers the whole region, used or not.
         let mut pilots = Pilots([Sample::ZERO; PILOTS + 4]);
         let places = row.0[first..].chunks_exact(2);
@@ -340,7 +355,7 @@ impl Channel {
         let mut out = Row::ZERO;
         let (mut power, mut count) = (0, 0);
         let mut rough = 0u64;
-        let used = (0..BLOCKS).filter(|b| blocks >> b & 1 == 1);
+        let used = (0..MAX_BLOCKS).filter(|b| blocks >> b & 1 == 1);
         for (out, b) in out.0.chunks_exact_mut(12).zip(used) {
             let pilots = &pilots.0[6 * b..6 * b + 6];
             for (i, two) in out.chunks_exact_mut(2).enumerate() {
@@ -370,13 +385,23 @@ impl Channel {
 }
 
 /// Reference subcarriers of the channel in one symbol, in whole vectors.
-const PILOTS: usize = (6 * BLOCKS).next_multiple_of(4);
+const PILOTS: usize = (6 * MAX_BLOCKS).next_multiple_of(4);
 
 #[repr(align(16))]
 struct Pilots([Sample; PILOTS + 4]);
 
 /// Vectors for half the soft bits of one symbol.
-const SPLIT: usize = (24 * BLOCKS).div_ceil(32);
+const SPLIT: usize = (24 * MAX_BLOCKS).div_ceil(32);
+
+/// The blocks of a data block, one bit for each. As narrow as the build
+/// allows: 64-bit numbers are slow on the ESP32-S3.
+#[cfg(feature = "esp32s3")]
+type Mask = u32;
+/// The blocks of a data block, one bit for each.
+#[cfg(not(feature = "esp32s3"))]
+type Mask = u64;
+
+const _: () = assert!(MAX_BLOCKS <= Mask::BITS as usize, "blocks are bits of a Mask");
 
 const _: () = assert!(BYTES_MAX == super::ldpc::K_MAX / 8);
 
@@ -385,10 +410,9 @@ pub(crate) const RATES: [u16; 10] = [120, 157, 193, 251, 308, 379, 449, 526, 602
 
 /// Block sizes of TS 38.214, table 5.1.3.2-1.
 static SIZES: [u16; 93] = [
-    24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176,
-    184, 192, 208, 224, 240, 256, 272, 288, 304, 320, 336, 352, 368, 384, 408, 432, 456, 480,
-    504, 528, 552, 576, 608, 640, 672, 704, 736, 768, 808, 848, 888, 928, 984, 1032, 1064, 1128,
-    1160, 1192, 1224, 1256, 1288, 1320, 1352, 1416, 1480, 1544, 1608, 1672, 1736, 1800, 1864,
-    1928, 2024, 2088, 2152, 2216, 2280, 2408, 2472, 2536, 2600, 2664, 2728, 2792, 2856, 2976,
-    3104, 3240, 3368, 3496, 3624, 3752, 3824,
+    24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128, 136, 144, 152, 160, 168, 176, 184, 192, 208, 224, 240,
+    256, 272, 288, 304, 320, 336, 352, 368, 384, 408, 432, 456, 480, 504, 528, 552, 576, 608, 640, 672, 704, 736, 768,
+    808, 848, 888, 928, 984, 1032, 1064, 1128, 1160, 1192, 1224, 1256, 1288, 1320, 1352, 1416, 1480, 1544, 1608, 1672,
+    1736, 1800, 1864, 1928, 2024, 2088, 2152, 2216, 2280, 2408, 2472, 2536, 2600, 2664, 2728, 2792, 2856, 2976, 3104,
+    3240, 3368, 3496, 3624, 3752, 3824,
 ];

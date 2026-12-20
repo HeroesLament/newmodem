@@ -2,6 +2,7 @@
 //! recording without end, and to it while nothing is recorded.
 
 use core::sync::atomic::{AtomicU32, Ordering};
+use nrwave::ue::tally::{self, Count};
 
 use nrwave::radio::{Radio, Sample, SampleTime};
 
@@ -38,12 +39,12 @@ const DELAY: u64 = 0;
 /// Bursts since the start, and for the first ones their length, the samples
 /// there were to spare, and the slot on the radio's clock.
 static BURSTS: AtomicU32 = AtomicU32::new(0);
-static NOTES: [[AtomicU32; 3]; 40] = [const { [const { AtomicU32::new(0) }; 3] }; 40];
+static NOTES: [[AtomicU32; 3]; 4] = [const { [const { AtomicU32::new(0) }; 3] }; 4];
 /// For bursts that are played while made: microseconds ahead when asked for;
 /// how long before that the last recording of the start of a slot was asked for,
 /// and was there; and how late that one came after its last sample.
 static GRANTS: AtomicU32 = AtomicU32::new(0);
-static GRANT_NOTES: [[AtomicU32; 4]; 48] = [const { [const { AtomicU32::new(0) }; 4] }; 48];
+static GRANT_NOTES: [[AtomicU32; 4]; 4] = [const { [const { AtomicU32::new(0) }; 4] }; 4];
 /// Ticks when the last short recording was asked for and was there, and its lag
 /// in samples.
 static HEARD: [AtomicU32; 3] = [const { AtomicU32::new(0) }; 3];
@@ -106,6 +107,8 @@ pub struct Own<'a, F> {
     pub copying: u64,
     /// Most samples that the phone was behind.
     pub behind: u64,
+    /// The power step it started with, which the cell's wishes count from.
+    base: u32,
 }
 
 impl<'a, F: FnMut()> Own<'a, F> {
@@ -118,7 +121,19 @@ impl<'a, F: FnMut()> Own<'a, F> {
         receiver.tune(CENTRE_MHZ, khz, |_| ());
         receiver.gain(Some(GAIN));
         stream::start();
-        Self { receiver, ring, copy: Copier::with_blocks(3, 2), khz, sample: 0, time: KEPT as u64, alive, waiting: 0, copying: 0, behind: 0 }
+        Self {
+            receiver,
+            ring,
+            copy: Copier::with_blocks(3, 2),
+            khz,
+            sample: 0,
+            time: KEPT as u64,
+            alive,
+            waiting: 0,
+            copying: 0,
+            behind: 0,
+            base: play::step(),
+        }
     }
 
     /// By how many millionths of a millionth the crystal is slow: that is what
@@ -185,6 +200,27 @@ impl<F: FnMut()> Radio for Own<'_, F> {
         }
     }
 
+    fn power(&mut self, decibels: i16) -> Option<i8> {
+        /// What a step is worth, in tenths of a decibel: measured at a cell.
+        const STEP: i32 = 36;
+        let top = crate::radio::POWER_STEPS as i32 - 1;
+        if self.base > top as u32 {
+            // Silent: there is nothing to turn up.
+            return None;
+        }
+        /// Whether the cell's wishes are followed. Not yet: the cell judges by
+        /// the blocks it reads best, and asks for less until nothing is left.
+        const FOLLOW: bool = false;
+        let wanted = self.base as i32 + (decibels as i32 * 10 + STEP / 2).div_euclid(STEP);
+        // Left as it is while the wishes are not followed: something else
+        // may be choosing the step.
+        let step = if FOLLOW { wanted.clamp(0, top) } else { (play::step() as i32).clamp(0, top) };
+        if step as u32 != play::step() {
+            play::set_step(step as u32);
+        }
+        Some(((top - step) * STEP / 10) as i8)
+    }
+
     fn transmit(&mut self, at: SampleTime, burst: &[Sample]) -> Result<(), Trouble> {
         (self.alive)();
         let from = self.sample(at) - DELAY;
@@ -192,12 +228,20 @@ impl<F: FnMut()> Radio for Own<'_, F> {
         let ahead = from as i64 - now as i64;
         let spare = ahead - NOTICE - burst.len() as i64 * NOTICE_EACH.0 / NOTICE_EACH.1;
         note(burst.len(), spare, at);
+        tally::spare(spare);
         if spare < 0 {
             // As if the cell had not heard it, which it can deal with.
+            tally::count(Count::SentLate);
             return Ok(());
         }
         // SAFETY: promised to `new`.
-        if unsafe { play::send(self.ring, &mut self.copy, from, burst) } { Ok(()) } else { Err(Trouble::Full) }
+        if unsafe { play::send(self.ring, &mut self.copy, from, burst) } {
+            tally::count(Count::Sent);
+            Ok(())
+        } else {
+            tally::count(Count::Full);
+            Err(Trouble::Full)
+        }
     }
 
     fn transmit_as_made(
@@ -207,7 +251,6 @@ impl<F: FnMut()> Radio for Own<'_, F> {
         range: Range<usize>,
         make: &mut dyn FnMut(&mut [Sample], &dyn Fn(usize)) -> bool,
     ) -> Result<(), Trouble> {
-        const SLOT: usize = nrwave::phy::SLOT;
         (self.alive)();
         let from = self.sample(at) - DELAY;
         let now = (clock() - stream::started()) * 12 / 25;
@@ -227,7 +270,12 @@ impl<F: FnMut()> Radio for Own<'_, F> {
         GRANTS.store(n + 1, Ordering::Relaxed);
         // SAFETY: promised to `new`.
         let order = if ahead < HURRIED { None } else { unsafe { play::send_as_made(self.ring, from, range.clone()) } };
-        let Some((order, room)) = order else { return Ok(()) };
+        tally::spare(ahead - HURRIED);
+        let Some((order, room)) = order else {
+            tally::count(if ahead < HURRIED { Count::MadeLate } else { Count::Full });
+            return Ok(());
+        };
+        tally::count(Count::Made);
         // Made here, where memory is fast, and copied symbol by symbol to
         // where it can stay until it has been played: at two bytes a sample,
         // as the copying is what takes the time.
@@ -255,7 +303,9 @@ impl<F: FnMut()> Radio for Own<'_, F> {
             } else {
                 // SAFETY: these samples have been written, and nobody writes
                 // them again.
-                scale.set(play::scale(unsafe { core::slice::from_raw_parts(first.add(range.start), done - range.start) }));
+                scale.set(play::scale(unsafe {
+                    core::slice::from_raw_parts(first.add(range.start), done - range.start)
+                }));
             }
             let from = copied.get();
             let until = if done >= range.end { range.end.next_multiple_of(32) } else { done / 32 * 32 };
@@ -264,7 +314,10 @@ impl<F: FnMut()> Radio for Own<'_, F> {
                 // written or read again by who makes them. They become half as
                 // many bytes where they are, and go to as many of the room.
                 unsafe {
-                    nrwave::phy::upsample::narrow(core::slice::from_raw_parts_mut(first.add(from), until - from), scale.get());
+                    nrwave::phy::upsample::narrow(
+                        core::slice::from_raw_parts_mut(first.add(from), until - from),
+                        scale.get(),
+                    );
                     copy.start(first.add(from), to.add(2 * from).cast(), (until - from) * 2);
                 }
                 copied.set(until);

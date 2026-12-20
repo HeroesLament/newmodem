@@ -447,10 +447,8 @@ mod tests {
             handshake(&mut s, "REP").unwrap();
             let mut n = 0u32;
             while read_message(&mut s).is_ok() {
-                let body: Vec<u8> = (0..700)
-                    .flat_map(|i| [((n + i) % 256) as f32 / 1000.0, 0.0])
-                    .flat_map(f32::to_le_bytes)
-                    .collect();
+                let body: Vec<u8> =
+                    (0..700).flat_map(|i| [((n + i) % 256) as f32 / 1000.0, 0.0]).flat_map(f32::to_le_bytes).collect();
                 n += 700;
                 if write_message(&mut s, &body).is_err() {
                     break;
@@ -483,7 +481,13 @@ mod tests {
         for (n, s) in sent.chunks(4).enumerate() {
             let v = f32::from_le_bytes(s.try_into().unwrap());
             let sending = (1_500..1_600).contains(&(n / 2));
-            let want = if !sending { 0.0 } else if n % 2 == 0 { 1.0 / 512.0 } else { -1.0 / 512.0 };
+            let want = if !sending {
+                0.0
+            } else if n % 2 == 0 {
+                1.0 / 512.0
+            } else {
+                -1.0 / 512.0
+            };
             assert_eq!(v, want, "{n}");
         }
         drop(radio);

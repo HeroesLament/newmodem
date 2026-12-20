@@ -98,11 +98,16 @@ fn run_on() {
     const B: usize = 0x3fcc_0000;
     const SIZE: usize = 0x1_0000;
     // SAFETY of both: as in `try_it`.
-    let set = |from: usize| (from..from + SIZE).step_by(4).for_each(|at| unsafe { (at as *mut u32).write_volatile(MARK) });
+    let set =
+        |from: usize| (from..from + SIZE).step_by(4).for_each(|at| unsafe { (at as *mut u32).write_volatile(MARK) });
     let fresh = |from: usize| {
         let all = (from..from + SIZE).step_by(4);
         let word = |at: &usize| unsafe { (*at as *const u32).read_volatile() != MARK };
-        (all.clone().filter(word).count(), all.clone().find(word).map(|at| (at - from) / 4), all.rev().find(word).map(|at| (at - from) / 4))
+        (
+            all.clone().filter(word).count(),
+            all.clone().find(word).map(|at| (at - from) / 4),
+            all.rev().find(word).map(|at| (at - from) / 4),
+        )
     };
     let wait = |until: u64| while clock() < until {};
     let before = peek(radio::MEMORY_USE);
@@ -159,7 +164,8 @@ fn try_it(mask: u32, count: u32) {
     let state = peek(radio::CONTROL);
     poke(radio::CONTROL, 0);
     poke(radio::MEMORY_USE, before);
-    let _ = write!(Usb, "banks {mask:04b}, {count} samples: {took} ticks, state {state:08x}, was {before:08x}, changed");
+    let _ =
+        write!(Usb, "banks {mask:04b}, {count} samples: {took} ticks, state {state:08x}, was {before:08x}, changed");
     let changed = |at: usize| {
         // SAFETY: as above.
         unsafe { (at as *const u32).read_volatile() != MARK }

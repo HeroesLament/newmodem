@@ -15,8 +15,10 @@ use nrwave::radio::Sample;
 
 const GOOD: Report<'static> = Report { answers: &[true], request: false };
 
+/// Over the samples of a slot at 7.68 MS/s and the few after it that a
+/// recording holds, whatever the largest slot the build has room for.
 fn checksum(burst: &[Sample]) -> u16 {
-    burst.iter().fold(0, |c, s| {
+    burst[..7_680 + 8].iter().fold(0, |c, s| {
         let ([a, b], [d, e], [f, g]) = (c.to_le_bytes(), s.re.to_le_bytes(), s.im.to_le_bytes());
         crc16(&[a, b, d, e, f, g])
     })
@@ -26,7 +28,7 @@ fn checksum(burst: &[Sample]) -> u16 {
 /// and an answer in the first resource.
 #[test]
 fn sends_what_it_always_sent() {
-    let tuning = Tuning { centre_hz: 2_489_000_000, offset_hz: 0 };
+    let tuning = Tuning::new(2_489_000_000, 0);
     let pci = Pci::new(1).unwrap();
     let mut burst = Box::new(Aligned([Sample::ZERO; RECORDING]));
     let burst = &mut burst.0;
@@ -39,10 +41,17 @@ fn sends_what_it_always_sent() {
     let message = [52, 0x12, 0x46, 0x8a, 0xcf, 0x13, 0x46, 63];
     let mut encoder = Box::new(Encoder::new());
     let mut modulator = Modulator::new(burst, tuning);
-    assert!(encoder.write(&message, &grant, 8, &Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 }, Acks::NONE, &mut modulator));
+    assert!(encoder.write(
+        &message,
+        &grant,
+        8,
+        &Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 },
+        Acks::NONE,
+        &mut modulator
+    ));
     let request = checksum(burst);
 
     burst.fill(Sample::ZERO);
-    Place::common(1, 0, pci, None).unwrap().write(7, GOOD, &mut Modulator::new(burst, tuning));
+    Place::common(1, 0, pci, None, 25).unwrap().write(7, GOOD, &mut Modulator::new(burst, tuning));
     assert_eq!([preamble, request, checksum(burst)], [0x3fc5, 0x510f, 0xa8e9]);
 }

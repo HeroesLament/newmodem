@@ -59,13 +59,7 @@ impl Link {
     pub fn new(width: u32) -> Self {
         Self {
             width,
-            out: Out {
-                first: 0,
-                next: 0,
-                messages: core::array::from_fn(|_| Packet::new()),
-                at: (0, 0),
-                asked: None,
-            },
+            out: Out { first: 0, next: 0, messages: core::array::from_fn(|_| Packet::new()), at: (0, 0), asked: None },
             into: In { number: 0, message: Packet::new(), gap: None, seen: 0, report: false },
         }
     }
@@ -104,7 +98,11 @@ impl Link {
     }
 
     fn header(&self) -> usize {
-        if self.width == 12 { 2 } else { 3 }
+        if self.width == 12 {
+            2
+        } else {
+            3
+        }
     }
 
     /// Writes the next part, of at most `room` bytes, to `to`. False if there

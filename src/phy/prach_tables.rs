@@ -1,4 +1,7 @@
 //! Numbers of TS 38.211, table 6.3.3.1-3.
+//!
+//! Transcribed from OCUDU's copy of the table. See THIRD_PARTY.md and
+//! LICENSES/OCUDU-BSD-3-Clause-Open-MPI.txt.
 
 /// Root of the sequence for each logical index.
 #[rustfmt::skip]

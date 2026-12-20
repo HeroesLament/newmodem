@@ -11,7 +11,7 @@ use nrwave::phy::SLOT;
 use nrwave::radio::Sample;
 
 use crate::radio::{self, poke};
-use crate::stream::{cycles, wait, Copier, BLOCK, Moment, BANKS, KEPT, ROUND};
+use crate::stream::{cycles, wait, Copier, Moment, BANKS, BLOCK, KEPT, ROUND};
 
 /// Its control register, like that of the one that records.
 const CONTROL: usize = 0x6003_3d64;
@@ -72,8 +72,8 @@ struct Order {
     narrow: AtomicBool,
 }
 
-static QUEUE: [Order; ORDERS] =
-    [const { Order {
+static QUEUE: [Order; ORDERS] = [const {
+    Order {
         full: AtomicBool::new(false),
         at: Moment::new(),
         len: AtomicU32::new(0),
@@ -81,7 +81,8 @@ static QUEUE: [Order; ORDERS] =
         from: AtomicU32::new(0),
         there: AtomicU32::new(0),
         narrow: AtomicBool::new(false),
-    } }; ORDERS];
+    }
+}; ORDERS];
 /// Number of the next order in, and out.
 static IN: AtomicU32 = AtomicU32::new(0);
 static OUT: AtomicU32 = AtomicU32::new(0);
@@ -109,7 +110,15 @@ static FILLED: AtomicU32 = AtomicU32::new(0);
 /// and cycles for handing it over and for the first bank.
 pub fn report() -> (u32, u32, [i32; 3], [u32; 2], u32, u32, i32) {
     let get = |a: &AtomicU32| a.load(Ordering::Relaxed);
-    (get(&PLAYED), get(&LATE), LEFT.each_ref().map(|l| get(l) as i32), TURNS.each_ref().map(get), get(&HANDED), get(&FILLED), LEAST.swap(i32::MAX as u32, Ordering::Relaxed) as i32)
+    (
+        get(&PLAYED),
+        get(&LATE),
+        LEFT.each_ref().map(|l| get(l) as i32),
+        TURNS.each_ref().map(get),
+        get(&HANDED),
+        get(&FILLED),
+        LEAST.swap(i32::MAX as u32, Ordering::Relaxed) as i32,
+    )
 }
 
 /// Chooses the power step, or [`SILENT`]. The radio has to be up.
@@ -118,6 +127,11 @@ pub fn set_step(step: u32) {
         radio::choose_power(step);
     }
     STEP.store(step, Ordering::Relaxed);
+}
+
+/// The power step chosen, or [`SILENT`].
+pub fn step() -> u32 {
+    STEP.load(Ordering::Relaxed)
 }
 
 /// Drops what waits. Only while nothing is recorded.
@@ -176,7 +190,11 @@ pub unsafe fn send(ring: *const Sample, copy: &mut Copier, at: u64, burst: &[Sam
 ///
 /// # Safety
 /// `ring` has to be the one given to [`run`](crate::stream::run).
-pub unsafe fn send_as_made(ring: *const Sample, at: u64, range: core::ops::Range<usize>) -> Option<(usize, &'static mut [Sample])> {
+pub unsafe fn send_as_made(
+    ring: *const Sample,
+    at: u64,
+    range: core::ops::Range<usize>,
+) -> Option<(usize, &'static mut [Sample])> {
     let number = IN.load(Ordering::Relaxed);
     let i = number as usize % ORDERS;
     let order = &QUEUE[i];
@@ -333,7 +351,11 @@ impl Maker<'_> {
                 // too much is memory outside as well.
                 unsafe {
                     let raw = all.add(size_of::<Sample>() * at + 2 * whole).sub(early);
-                    self.copy.start((wanted - early) as *const Sample, raw.cast(), (2 * count + early).next_multiple_of(4));
+                    self.copy.start(
+                        (wanted - early) as *const Sample,
+                        raw.cast(),
+                        (2 * count + early).next_multiple_of(4),
+                    );
                 }
                 self.widen[chunk % 2] = whole;
             } else {
@@ -408,7 +430,18 @@ pub fn play(next: Next, work: &mut Chunks, copy: &mut Copier, free: u32) {
     let from = order.from.load(Ordering::Relaxed) as *const Sample;
     let all = groups(next.len);
     let narrow = order.narrow.load(Ordering::Relaxed);
-    let mut maker = Maker { chunks: &mut work.chunks, copy, from, len: next.len, order, narrow, widen: [0; 2], loaded: 0, made: 0, all };
+    let mut maker = Maker {
+        chunks: &mut work.chunks,
+        copy,
+        from,
+        len: next.len,
+        order,
+        narrow,
+        widen: [0; 2],
+        loaded: 0,
+        made: 0,
+        all,
+    };
     maker.load(0, false);
 
     // Some groups of a bank at a time.

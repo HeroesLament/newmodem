@@ -20,8 +20,8 @@
 
 use super::bits::{Malformed, Reader};
 pub use super::schema_tables::Tag;
-use super::schema_tables::{TAGS, WORDS};
 pub(super) use super::schema_tables::{CELL_GROUP, FIRST_MESSAGE, MESSAGE};
+use super::schema_tables::{TAGS, WORDS};
 
 /// What a part of a message holds.
 #[derive(Clone, Debug)]
@@ -38,7 +38,11 @@ pub enum Value<'a> {
 impl Value<'_> {
     /// The number, or 0 if it is something else.
     pub fn number(&self) -> u64 {
-        if let Self::Number(n) = self { *n } else { 0 }
+        if let Self::Number(n) = self {
+            *n
+        } else {
+            0
+        }
     }
 }
 

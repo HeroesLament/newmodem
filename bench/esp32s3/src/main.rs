@@ -12,10 +12,10 @@ use core::hint::black_box;
 use core::ptr::{addr_of, addr_of_mut, read_volatile, write_volatile};
 
 use nrwave::phy::fft::{self, Symbol};
+use nrwave::phy::kernel::{assembly, compiled, portable, Bytes, Check, Lanes};
 use nrwave::phy::resample::{self, Bias, Phase};
 use nrwave::phy::upsample;
 use nrwave::phy::FFT_SIZE;
-use nrwave::phy::kernel::{assembly, compiled, portable, Bytes, Check, Lanes};
 use nrwave::radio::Sample;
 
 #[cfg(feature = "pairs")]
@@ -26,6 +26,9 @@ mod search;
 mod sib1;
 #[cfg(feature = "test")]
 mod uplink;
+
+#[cfg(not(any(feature = "test", feature = "search", feature = "pairs")))]
+compile_error!("choose what to time: --features test, search or pairs (run.sh does this)");
 
 #[cfg(feature = "pairs")]
 use pairs::run;
@@ -40,6 +43,7 @@ fn run(mhz: u32) {
 }
 
 /// Samples from the bytes that `newmodem` writes.
+#[cfg(any(feature = "test", feature = "search"))]
 const fn parse<const N: usize, const BYTES: usize>(bytes: &[u8; BYTES]) -> [Sample; N] {
     assert!(BYTES == 4 * N);
     let mut out = [Sample::ZERO; N];
@@ -99,14 +103,15 @@ extern "C" fn main() -> ! {
         let mhz = measure_mhz();
         let _ = writeln!(Usb, "\r\nnewmodem on ESP32-S3, round {round}, {mhz} MHz\r");
         run(mhz);
-                {
+        {
             let mut slot = [Sample::ZERO; 1_920];
             let input = [Sample::new(1_000, -1_000); 4_020];
             let (_, cycles) = timed(|| resample::resample(black_box(&input), &mut slot));
             report("quarter of a slot from 16 to 7.68 MS/s", cycles, mhz);
             report("a hundredth of a slot from 7.68 to 40 MS/s", play(), mhz);
             let (asm, rust) = compare();
-            let _ = writeln!(Usb, "  differs from plain Rust in 6600 tries: assembly {asm}, compiled {rust} (of 1200)\r");
+            let _ =
+                writeln!(Usb, "  differs from plain Rust in 6600 tries: assembly {asm}, compiled {rust} (of 1200)\r");
         }
         let start = cycle_count();
         while cycle_count().wrapping_sub(start) < mhz * 1_000_000 {}
@@ -139,7 +144,7 @@ fn compare() -> (u32, u32) {
         let x = Symbol(core::array::from_fn(|_| Sample::new(random(bits), random(bits))));
         let (mut p, mut q, mut r) = (x, x, x);
         let halvings = (
-            fft::forward_portable(&mut p),
+            fft::forward_portable(&mut p, 512),
             fft::forward_both_ways(&mut q, true),
             fft::forward_both_ways(&mut r, false),
         );
@@ -170,7 +175,9 @@ fn compare() -> (u32, u32) {
         let sums = [portable::correlate, assembly::correlate].map(|f| f(&x[from..], &reference[..n], i % 12));
         wrong.0 += (sums[0] != sums[1]) as u32;
 
-        let phases: [Phase; 12] = core::array::from_fn(|_| core::array::from_fn(|_| core::array::from_fn(|_| Lanes(core::array::from_fn(|_| random(1 + i % 15))))));
+        let phases: [Phase; 12] = core::array::from_fn(|_| {
+            core::array::from_fn(|_| core::array::from_fn(|_| Lanes(core::array::from_fn(|_| random(1 + i % 15)))))
+        });
         let x: [Sample; 80] = core::array::from_fn(|_| Sample::new(random(1 + i % 16), random(1 + i % 16)));
         let (from, long) = (i as usize % 8, i as usize % 28);
         let mut out = [[Sample::ZERO; 28]; 2];
@@ -218,7 +225,8 @@ fn compare() -> (u32, u32) {
 
         #[repr(align(16))]
         struct Words([[u32; 4]; 4]);
-        let words = Words(core::array::from_fn(|_| core::array::from_fn(|_| (random(16) as u32) << 16 ^ random(16) as u32)));
+        let words =
+            Words(core::array::from_fn(|_| core::array::from_fn(|_| (random(16) as u32) << 16 ^ random(16) as u32)));
         let mut out = [[Lanes([0; 8]); 4]; 2];
         portable::unpack(&words.0[..n], &mut out[0][..n]);
         assembly::unpack(&words.0[..n], &mut out[1][..n]);
@@ -228,7 +236,10 @@ fn compare() -> (u32, u32) {
         let from = i as usize % 8;
         let phase = random(10) as i32;
         let (mut p, mut q) = (Symbol::ZERO, Symbol::ZERO);
-        let halvings = (fft::channel_portable(&x[from..], phase, &mut p), fft::channel(&x[from..], phase, &mut { Symbol::ZERO }, &mut q));
+        let halvings = (
+            fft::channel_portable(&x[from..], nrwave::phy::Waveform::NARROW, phase, &mut p),
+            fft::channel(&x[from..], nrwave::phy::Waveform::NARROW, phase, &mut { Symbol::ZERO }, &mut q),
+        );
         wrong.0 += (halvings.0 != halvings.1 || p != q) as u32;
 
         let signs: [u8; 4] = core::array::from_fn(|_| random(8) as u8);
@@ -257,7 +268,8 @@ fn compare() -> (u32, u32) {
         assembly::add_turned(&a, &one, &mut sums[1][..n]);
         wrong.0 += (sums[0] != sums[1]) as u32;
 
-        let mut some = || -> [Lanes; 8] { core::array::from_fn(|_| Lanes(core::array::from_fn(|_| random(1 + i % 16)))) };
+        let mut some =
+            || -> [Lanes; 8] { core::array::from_fn(|_| Lanes(core::array::from_fn(|_| random(1 + i % 16)))) };
         let (y, h) = (some(), some());
         let mut out = [[Bytes::ZERO; 4]; 2];
         portable::demap(&y, &h, i % 20, &mut out[0][..n]);
@@ -269,7 +281,8 @@ fn compare() -> (u32, u32) {
         assembly::unsign(&mut y[1][..n], &signs);
         wrong.0 += (y[0] != y[1]) as u32;
         let bits = 1 + i % 8;
-        let mut some = || -> [Bytes; 4] { core::array::from_fn(|_| Bytes(core::array::from_fn(|_| random(bits) as i8))) };
+        let mut some =
+            || -> [Bytes; 4] { core::array::from_fn(|_| Bytes(core::array::from_fn(|_| random(bits) as i8))) };
         let (soft, message, old) = (some(), some(), some());
         let check = Check { first: Bytes(some()[0].0.map(|v| v & 63)), second: Bytes([90; 16]), sign: some()[0] };
         let (mut rest, mut checks) = ([old; 2], [[check; 4]; 2]);

@@ -5,22 +5,27 @@ pings back with no cable between it and the cell, using nothing but its own
 Wi-Fi radio. It is a first light and not a product: one board, one cell, in a
 shielded box, at the chip's weakest power step.
 
+On 2026-12-20 it handed over between two cells over the air: it measured both,
+reported the better one, and the cell moved it through the core (N2).
+
 | | Simulated radio (ZeroMQ) | On the air |
 |---|---|---|
 | Find the cell, read MIB and SIB1 | yes | yes |
 | Random access and connection | yes | yes |
 | Register and get an address | yes | yes |
 | Ping | yes | yes |
-| Handover | no | no |
+| Handover | yes | yes |
 
 Tested against one network only: OCUDU (commit 70b847f) with Open5GS. On the
 air the cell is a LibreSDR (Zynq-7020 and AD9363) that OCUDU reaches over DIFI,
 on band n53 at 2489 MHz, with 30 dB of attenuation, in a grounded foil box.
+For handover a second LibreSDR runs a second cell (PCI 2) on the same
+frequency, held in time with the first.
 
 The library's way in is `nrwave::phone`: `Phone` finds a cell, `Camped` has read
 its settings, `Connected` sends and receives packets.
 
-Last updated: 2026-12-19.
+Last updated: 2026-12-20.
 
 ## How to read the tables
 
@@ -68,7 +73,7 @@ The test cell is band n53 at 2489 MHz.
 | Polar codes | Air | `phy::polar` | successive cancellation, no list |
 | LDPC | Air | `phy::ldpc` | base graph 2 |
 | CSI-RS, tracking reference signal | No | | |
-| Measuring other cells | No | | needed for handover |
+| Measuring other cells | Air | `ue::session` | SS-RSRP from the SSS, referenced to the PSS; the neighbour is found among all 1007 cells, a part each 40 ms; layer 3 filter |
 
 ## Physical layer, to the cell
 
@@ -103,8 +108,8 @@ The test cell is band n53 at 2489 MHz.
 | RRC: setup, security, reconfiguration | Air | `stack::rrc` | release 15 messages |
 | RRC: release | Part | `ue::session` | noticed, then it is over |
 | RRC: reestablishment, inactive, SRB2 | No | | |
-| RRC: measurement reports | No | | needed for handover |
-| RRC: handover | No | | |
+| RRC: measurement reports | Air | `stack::rrc` | event A3 only; OCUDU starts the handover from them |
+| RRC: handover | Air | `stack::rrc`, `phone` | reconfiguration with sync, new keys, random access on the target; the target is taken to be set up like the source; no T304 or reestablishment |
 | Paging | No | | |
 | NAS: registration | Air | `stack::nas` | no deregistration, no update |
 | NAS: 5G-AKA with MILENAGE | Air | `stack::nas`, `crypto` | |
@@ -139,8 +144,8 @@ The test cell is band n53 at 2489 MHz.
 | Repeat a recording | Air | `firmware/play.exs` |
 | Compare crystals | Air | `firmware/measure.sh`, with an older firmware; the boards are up to 2 ppm apart |
 | Live OCUDU cell through LibreFronthaul | Air | timed transmit and receive in the FPGA; DIFI to OCUDU, 3 ms ahead |
-| Frequency correction for each radio | No | |
-| Second cell | No | |
+| Frequency correction for each radio | Air | the FPGA sets the crystal's tuning voltage; a third board listens to both cells and steers the second, within about 2 us |
+| Second cell | Air | PCI 2, same frequency, 5 ms behind the first |
 
 ## How sturdy
 
@@ -183,8 +188,9 @@ What makes it fragile:
 1. Leaving properly. The firmware calls again by itself, up to four times,
    but that has not been needed in a run yet.
 2. Power control, and more than one distance.
-3. A second cell and handover, which needs measurements, their reports, and
-   reconfiguration with sync.
+3. Handover that holds: with a weaker uplink to the target cell the phone is
+   dropped there, and the first cell is chosen by what the search finds, not
+   by strength.
 4. The two gaps marked under NAS.
 
 ## Keeping this honest

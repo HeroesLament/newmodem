@@ -215,11 +215,6 @@ pub fn turn_to_receive() {
     hold_gain();
 }
 
-/// For finding out what state the radio is in.
-pub fn mode() -> u32 {
-    peek(MODE)
-}
-
 /// Reads a register, or 0 outside of where those are.
 pub fn look(at: usize) -> u32 {
     if (0x6000_0000..0x600d_0000).contains(&at) && at % 4 == 0 {

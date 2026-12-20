@@ -26,7 +26,7 @@ pub fn run(mhz: u32) {
     let mut burst = Aligned([Sample::ZERO; RECORDING]);
     let burst = &mut burst.0;
     let mut encoder = Encoder::new();
-    let tuning = Tuning { centre_hz: 2_489_000_000, offset_hz: 0 };
+    let tuning = Tuning::new(2_489_000_000, 0);
     let pci = Pci::new(1).unwrap();
 
     burst.fill(Sample::ZERO);
@@ -41,13 +41,20 @@ pub fn run(mhz: u32) {
     let message = [52, 0x12, 0x46, 0x8a, 0xcf, 0x13, 0x46, 63];
     let (_, cycles) = timed(|| {
         let mut modulator = Modulator::new(burst, tuning);
-        encoder.write(black_box(&message), &grant, 8, &Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 }, Acks::NONE, &mut modulator)
+        encoder.write(
+            black_box(&message),
+            &grant,
+            8,
+            &Sender { rnti: Rnti(0x4601), pci, dmrs_position: DmrsPosition::Symbol2 },
+            Acks::NONE,
+            &mut modulator,
+        )
     });
     report("request, 11 bytes in 3 blocks", cycles, mhz);
     let request = checksum(burst);
 
     burst.fill(Sample::ZERO);
-    let answer = Place::common(1, 0, pci, None).unwrap();
+    let answer = Place::common(1, 0, pci, None, 25).unwrap();
     let (_, cycles) = timed(|| answer.write(black_box(7), GOOD, &mut Modulator::new(burst, tuning)));
     report("answer to a block", cycles, mhz);
     let answered = checksum(burst);
@@ -93,7 +100,9 @@ pub fn run(mhz: u32) {
         let t = modulator.symbol_timed(black_box(&row), 3, &crate::cycle_count);
         let d: [u32; 6] = core::array::from_fn(|i| t[i + 1].wrapping_sub(t[i]));
         let _ = writeln!(Usb, "    of it: copy in, swap, transform, turn, swap, copy out: {d:?}\r");
-        let (_, cycles) = timed(|| { black_box(&mut Modulator::new(burst, tuning)); });
+        let (_, cycles) = timed(|| {
+            black_box(&mut Modulator::new(burst, tuning));
+        });
         report("    a new modulator", cycles, mhz);
     }
     let aes = nrwave::crypto::aes::Aes::new(&[7; 16]);

@@ -89,6 +89,7 @@ pub trait Radio {
     ///
     /// # Errors
     /// Fails as [`transmit`](Self::transmit) does.
+    #[allow(clippy::type_complexity)]
     fn transmit_as_made(
         &mut self,
         at: SampleTime,
@@ -96,7 +97,19 @@ pub trait Radio {
         range: Range<usize>,
         make: &mut dyn FnMut(&mut [Sample], &dyn Fn(usize)) -> bool,
     ) -> Result<(), Self::Error> {
-        if make(slot, &|_| ()) { self.transmit(at, &slot[range]) } else { Ok(()) }
+        if make(slot, &|_| ()) {
+            self.transmit(at, &slot[range])
+        } else {
+            Ok(())
+        }
+    }
+
+    /// Sends `decibels` stronger than it did at first, or weaker if negative,
+    /// as near as it can. Returns how many decibels are left up to its
+    /// strongest, or `None` if its power cannot be changed.
+    fn power(&mut self, decibels: i16) -> Option<i8> {
+        let _ = decibels;
+        None
     }
 
     /// Tunes to about `offset_hz` above the nominal frequency, for both ways, to
