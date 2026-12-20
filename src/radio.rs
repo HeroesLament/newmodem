@@ -27,8 +27,8 @@ impl Sample {
     }
 }
 
-/// A point on the radio's clock, counted in samples at
-/// [`SAMPLE_RATE_HZ`](crate::phy::SAMPLE_RATE_HZ).
+/// A point on the radio's clock, counted in samples at its current rate
+/// ([`Radio::sample_rate_hz`]).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SampleTime(pub u64);
 
@@ -126,5 +126,32 @@ pub trait Radio {
     /// How far above the nominal frequency the radio is tuned.
     fn offset_hz(&self) -> i32 {
         0
+    }
+
+    /// Moves where the radio listens and sends by `hz` from the centre of the
+    /// channel, a whole number of subcarriers, for a cell whose
+    /// synchronisation block lies outside the narrow channel around the
+    /// centre. Unlike [`tune`](Self::tune), the clock is not touched. False if
+    /// this radio cannot do that.
+    ///
+    /// # Errors
+    /// Fails if the hardware does.
+    fn shift(&mut self, hz: i32) -> Result<bool, Self::Error> {
+        Ok(hz == 0)
+    }
+
+    /// Samples per second, both ways.
+    fn sample_rate_hz(&self) -> u32 {
+        crate::phy::Waveform::NARROW.sample_rate_hz()
+    }
+
+    /// Changes the rate, both ways. The clock goes on, counting at the new
+    /// rate: a time before the change is as many seconds ago as it was.
+    /// False if this radio cannot run at `hz`.
+    ///
+    /// # Errors
+    /// Fails if the hardware does.
+    fn set_sample_rate_hz(&mut self, hz: u32) -> Result<bool, Self::Error> {
+        Ok(hz == self.sample_rate_hz())
     }
 }

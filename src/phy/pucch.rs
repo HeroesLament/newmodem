@@ -10,8 +10,9 @@ use super::uplink::{Modulator, AMPLITUDE};
 use super::Pci;
 use crate::radio::Sample;
 
-/// Cyclic shifts of the common resources.
-const SHIFTS: [u8; 3] = [0, 4, 8];
+/// The common sets in format 0, TS 38.213, table 9.2.1-1: blocks in from
+/// the edge, and the cyclic shifts. All start at symbol 12 and take two.
+const SETS: [(usize, &[u8]); 3] = [(0, &[0, 3]), (0, &[0, 4, 8]), (3, &[0, 4, 8])];
 
 /// Where on the channel to say something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,17 +59,19 @@ impl Report<'_> {
 impl Place {
     /// Works out the place from `set`, the set of common resources the cell
     /// uses before the phone has its own, and `number`, 0 to 15, of the
-    /// resource in it. `None` for sets other than 1, which version 1 does not
+    /// resource in it, on a channel of `channel` blocks. `None` for sets
+    /// other than 0 to 2, the ones in format 0, which version 1 does not
     /// know.
     pub fn common(set: u8, number: usize, pci: Pci, hopping_id: Option<u16>, channel: usize) -> Option<Self> {
-        if set != 1 || number >= 16 || channel < 8 {
+        let &(edge, shifts) = SETS.get(set as usize)?;
+        if number >= 16 || channel < 8 {
             return None;
         }
         // The second half of the resources starts at the other edge.
-        let from_edge = number % 8 / SHIFTS.len();
+        let from_edge = edge + number % 8 / shifts.len();
         let (low, high) = (from_edge, channel - 1 - from_edge);
         let blocks = if number < 8 { [low, high] } else { [high, low] };
-        let shift = SHIFTS[number % 8 % SHIFTS.len()];
+        let shift = shifts[number % 8 % shifts.len()];
         Some(Self { blocks, start: 12, symbols: 2, shift, id: hopping_id.unwrap_or(pci.get()) })
     }
 
@@ -142,5 +145,19 @@ mod tests {
         assert_eq!(place(7), ([2, 22], 4));
         assert_eq!(place(8), ([24, 0], 0));
         assert_eq!(place(15), ([22, 2], 4));
+    }
+
+    #[test]
+    fn the_other_sets_in_format_0_too() {
+        let pci = Pci::new(1).unwrap();
+        let place = |set, n| Place::common(set, n, pci, None, 52).map(|a| (a.blocks, a.shift)).unwrap();
+        // Two shifts: four blocks from each edge.
+        assert_eq!(place(0, 1), ([0, 51], 3));
+        assert_eq!(place(0, 7), ([3, 48], 3));
+        assert_eq!(place(0, 10), ([50, 1], 0));
+        // Three blocks in from the edges.
+        assert_eq!(place(2, 0), ([3, 48], 0));
+        assert_eq!(place(2, 15), ([46, 5], 4));
+        assert_eq!(Place::common(3, 0, pci, None, 52), None);
     }
 }

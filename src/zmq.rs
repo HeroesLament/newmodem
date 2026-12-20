@@ -107,6 +107,72 @@ pub struct SimulatedRadio {
     /// Factor from the base station's level to 10 bits, set by the first
     /// samples that are not silent.
     gain: Option<f32>,
+    /// Samples per second of the base station. `now` and the queue count
+    /// those.
+    native_hz: u32,
+    /// Samples of the base station for one of the phone's.
+    factor: u64,
+    /// Low-pass filter for changing the rate by `factor`, and the last samples
+    /// that went by, for it to start with.
+    filter: Vec<f32>,
+    history: VecDeque<[f32; 2]>,
+    /// Hertz by which the phone listens and sends above the channel's centre.
+    shift_hz: i32,
+    /// Samples of the base station by which the phone's clock is ahead of it,
+    /// so that a change of rate does not move the cell in time: the filter
+    /// delays what is received.
+    skew: i64,
+}
+
+/// Turns samples, one after another, by a frequency: what a mixer does.
+struct Turn {
+    now: [f64; 2],
+    step: [f64; 2],
+}
+
+impl Turn {
+    /// Down by `hz` (up if negative) at `rate`, from sample `n` on.
+    fn new(hz: i32, rate: u32, n: u64) -> Option<Self> {
+        if hz == 0 {
+            return None;
+        }
+        let rate = rate as i64;
+        let part = |k: i64| -std::f64::consts::TAU * (k.rem_euclid(rate)) as f64 / rate as f64;
+        let (start, step) = (part(hz as i64 * (n % rate as u64) as i64), part(hz as i64));
+        Some(Self { now: [start.cos(), start.sin()], step: [step.cos(), step.sin()] })
+    }
+
+    fn next(&mut self, [re, im]: [f32; 2]) -> [f32; 2] {
+        let [c, s] = self.now;
+        let out = [(re as f64 * c - im as f64 * s) as f32, (re as f64 * s + im as f64 * c) as f32];
+        let [a, b] = self.step;
+        self.now = [c * a - s * b, c * b + s * a];
+        out
+    }
+}
+
+/// Taps of the filter that changes the rate.
+const TAPS: usize = 63;
+
+/// A low-pass filter for `factor` times fewer samples: a windowed sinc that
+/// passes 0.4 of the lower rate.
+fn low_pass(factor: u64) -> Vec<f32> {
+    let cutoff = 0.4 / factor as f64;
+    let middle = (TAPS - 1) as f64 / 2.0;
+    let taps: Vec<f64> = (0..TAPS)
+        .map(|n| {
+            let t = n as f64 - middle;
+            let sinc = if t == 0.0 {
+                2.0 * cutoff
+            } else {
+                (std::f64::consts::TAU * cutoff * t).sin() / (std::f64::consts::PI * t)
+            };
+            let window = 0.54 - 0.46 * (std::f64::consts::TAU * n as f64 / (TAPS - 1) as f64).cos();
+            sinc * window
+        })
+        .collect();
+    let sum: f64 = taps.iter().sum();
+    taps.iter().map(|t| (t / sum) as f32).collect()
 }
 
 impl SimulatedRadio {
@@ -132,7 +198,34 @@ impl SimulatedRadio {
             now: SampleTime::default(),
             queue: VecDeque::new(),
             gain: None,
+            native_hz: crate::phy::Waveform::NARROW.sample_rate_hz(),
+            factor: 1,
+            filter: Vec::new(),
+            history: VecDeque::new(),
+            skew: 0,
+            shift_hz: 0,
         })
+    }
+
+    /// Where the phone's sample `at` is among those of the base station.
+    fn native(&self, at: SampleTime) -> SampleTime {
+        SampleTime((at.0 as i64 * self.factor as i64 - self.skew).max(0) as u64)
+    }
+
+    /// Samples of the base station by which the filter delays what comes in.
+    fn delay(&self) -> i64 {
+        if self.factor > 1 {
+            (TAPS as i64 - 1) / 2
+        } else {
+            0
+        }
+    }
+
+    /// For a base station that sends `hz` samples per second, the phone's
+    /// rate at first. Lower rates are whole powers of two below it.
+    pub fn at_rate(mut self, hz: u32) -> Self {
+        (self.native_hz, self.factor, self.filter, self.skew) = (hz, 1, Vec::new(), 0);
+        self
     }
 
     /// Adds a second base station on the same channel, 12 dB weaker than the
@@ -155,7 +248,7 @@ impl SimulatedRadio {
     /// From `at` on the second base station is the strong one, and the first
     /// one 12 dB weaker.
     pub fn move_over(&mut self, at: SampleTime) {
-        self.moved = Some(at);
+        self.moved = Some(self.native(at));
     }
 
     /// Lets time pass up to `until`, handing each received sample to `keep`
@@ -172,17 +265,34 @@ impl SimulatedRadio {
                 }
                 count = count.min(other.inbox.len());
                 let moved = self.moved;
+                let mut turn = Turn::new(self.shift_hz, self.native_hz, self.now.0);
                 for (i, (a, b)) in self.inbox.drain(..count).zip(other.inbox.drain(..count)).enumerate() {
                     let over = moved.is_some_and(|at| self.now + i as u64 >= at);
                     let (near, far) = if over { (b, a) } else { (a, b) };
-                    keep([near[0] + FAR * far[0], near[1] + FAR * far[1]]);
+                    let s = [near[0] + FAR * far[0], near[1] + FAR * far[1]];
+                    let s = turn.as_mut().map_or(s, |t| t.next(s));
+                    Self::remember(&mut self.history, s);
+                    keep(s);
                 }
             } else {
-                self.inbox.drain(..count).for_each(&mut keep);
+                let mut turn = Turn::new(self.shift_hz, self.native_hz, self.now.0);
+                for s in self.inbox.drain(..count) {
+                    let s = turn.as_mut().map_or(s, |t| t.next(s));
+                    Self::remember(&mut self.history, s);
+                    keep(s);
+                }
             }
             self.send_until(self.now + count as u64);
         }
         Ok(())
+    }
+
+    /// Keeps the last samples, for the filter to start with.
+    fn remember(history: &mut VecDeque<[f32; 2]>, s: [f32; 2]) {
+        if history.len() == TAPS {
+            history.pop_front();
+        }
+        history.push_back(s);
     }
 
     /// Asks a base station for more samples.
@@ -235,10 +345,55 @@ impl SimulatedRadio {
         if len > MAX_BURST {
             return Err(Error::TooLong(len));
         }
-        if at < self.now {
-            return Err(Error::TooLate { at, now: self.now });
+        if self.native(at) < self.now {
+            return Err(Error::TooLate { at, now: self.now() });
         }
         Ok(())
+    }
+
+    /// The phone's samples, `factor` times fewer, from the base station's:
+    /// `raw` comes right after `before`.
+    fn decimate(&self, before: &VecDeque<[f32; 2]>, raw: &[[f32; 2]], count: usize) -> Vec<[f32; 2]> {
+        let f = self.factor as usize;
+        let mut all: Vec<[f32; 2]> = Vec::with_capacity(TAPS + raw.len());
+        all.extend(std::iter::repeat_n([0.0; 2], TAPS - before.len()));
+        all.extend(before.iter());
+        let start = all.len();
+        all.extend_from_slice(raw);
+        (0..count)
+            .map(|m| {
+                let end = start + m * f;
+                let mut y = [0.0f32; 2];
+                for (k, h) in self.filter.iter().enumerate() {
+                    let x = all[end - k];
+                    y[0] += h * x[0];
+                    y[1] += h * x[1];
+                }
+                y
+            })
+            .collect()
+    }
+
+    /// The base station's samples, `factor` times more, from the phone's.
+    fn interpolate(&self, burst: &[Sample]) -> Vec<Sample> {
+        let f = self.factor as usize;
+        let gain = self.factor as f32;
+        let stuffed: Vec<[f32; 2]> = burst
+            .iter()
+            .flat_map(|s| std::iter::once([s.re as f32, s.im as f32]).chain(std::iter::repeat_n([0.0; 2], f - 1)))
+            .collect();
+        (0..stuffed.len())
+            .map(|n| {
+                let mut y = [0.0f32; 2];
+                for (k, h) in self.filter.iter().enumerate().take(n + 1) {
+                    let x = stuffed[n - k];
+                    y[0] += h * x[0];
+                    y[1] += h * x[1];
+                }
+                let part = |v: f32| (v * gain).round().clamp(-32_768.0, 32_767.0) as i16;
+                Sample::new(part(y[0]), part(y[1]))
+            })
+            .collect()
     }
 }
 
@@ -265,18 +420,23 @@ impl Radio for SimulatedRadio {
     type Error = Error;
 
     fn now(&self) -> SampleTime {
-        self.now
+        SampleTime(((self.now.0 as i64 + self.skew).max(0) as u64).div_ceil(self.factor))
     }
 
     fn receive(&mut self, at: SampleTime, burst: &mut [Sample]) -> Result<(), Error> {
         self.check(at, burst.len())?;
-        let end = at + burst.len() as u64;
+        let (f, count) = (self.factor, burst.len());
+        let (at, end) = (self.native(at), self.native(at + count as u64));
         if let Some((busy, _)) = self.queue.iter().find(|(t, b)| *t < end && at < *t + b.len() as u64) {
             return Err(Error::Overlap(*busy));
         }
         self.advance(at, |_| {})?;
-        let mut raw = Vec::with_capacity(burst.len());
+        let before = self.history.clone();
+        let mut raw = Vec::with_capacity(count * f as usize);
         self.advance(end, |s| raw.push(s))?;
+        if f > 1 {
+            raw = self.decimate(&before, &raw, count);
+        }
 
         let peak = raw.iter().flatten().fold(0.0f32, |p, v| p.max(v.abs()));
         if self.gain.is_none() && peak > 0.0 {
@@ -294,6 +454,27 @@ impl Radio for SimulatedRadio {
 
     fn transmit(&mut self, at: SampleTime, burst: &[Sample]) -> Result<(), Error> {
         self.check(at, burst.len())?;
+        let native;
+        let burst = if self.factor > 1 {
+            native = self.interpolate(burst);
+            &native[..]
+        } else {
+            burst
+        };
+        let at = self.native(at);
+        let turned;
+        let burst = match Turn::new(-self.shift_hz, self.native_hz, at.0) {
+            Some(mut turn) => {
+                let part = |v: f32| v.round().clamp(-32_768.0, 32_767.0) as i16;
+                turned = burst
+                    .iter()
+                    .map(|s| turn.next([s.re as f32, s.im as f32]))
+                    .map(|[re, im]| Sample::new(part(re), part(im)))
+                    .collect::<Vec<_>>();
+                &turned[..]
+            }
+            None => burst,
+        };
         let place = self.queue.partition_point(|(t, _)| *t < at);
         let end = at + burst.len() as u64;
         let clear_before = place == 0 || {
@@ -305,6 +486,26 @@ impl Radio for SimulatedRadio {
         }
         self.queue.insert(place, (at, burst.to_vec()));
         Ok(())
+    }
+
+    fn sample_rate_hz(&self) -> u32 {
+        self.native_hz / self.factor as u32
+    }
+
+    fn shift(&mut self, hz: i32) -> Result<bool, Error> {
+        self.shift_hz = hz;
+        Ok(true)
+    }
+
+    fn set_sample_rate_hz(&mut self, hz: u32) -> Result<bool, Error> {
+        if hz == 0 || self.native_hz % hz != 0 || !(self.native_hz / hz).is_power_of_two() {
+            return Ok(false);
+        }
+        let before = self.delay();
+        self.factor = (self.native_hz / hz) as u64;
+        self.filter = if self.factor > 1 { low_pass(self.factor) } else { Vec::new() };
+        self.skew += before - self.delay();
+        Ok(true)
     }
 }
 

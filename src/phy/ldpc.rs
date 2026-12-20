@@ -12,8 +12,13 @@ mod tables {
 }
 use tables::{COLUMNS, ROWS, SHIFTS};
 
-/// Largest lifting size supported: blocks of up to 2400 bits.
-#[cfg(not(feature = "small-blocks"))]
+/// Largest lifting size supported: blocks of up to 3840 bits, the most of
+/// base graph 2, which a cell of 10 MHz sends at its careful rates.
+#[cfg(not(any(feature = "small-blocks", feature = "esp32s3")))]
+pub const Z_MAX: usize = 384;
+/// On the ESP32-S3: blocks of up to 2400 bits, all that its 5 MHz channel
+/// needs.
+#[cfg(all(feature = "esp32s3", not(feature = "small-blocks")))]
 pub const Z_MAX: usize = 240;
 /// With `small-blocks`: blocks of up to 1600 bits, which is all that a cell
 /// of 5 MHz sends at its most careful rates, in two thirds of the memory.
@@ -567,7 +572,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!((seen.first(), seen.last()), (Some(&7), Some(&240)));
+        assert_eq!((seen.first(), seen.last()), (Some(&7), Some(&Z_MAX)));
     }
 
     #[test]

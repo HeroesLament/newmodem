@@ -36,7 +36,7 @@ use core::fmt;
 use crate::phy::grid::RECORDING;
 use crate::phy::pdcch::Region;
 use crate::phy::search::{Cell, Search};
-use crate::phy::SLOT;
+use crate::phy::{Spacing, Waveform, MAX_BLOCKS, SLOT};
 use crate::radio::{Radio, Sample, SampleTime};
 use crate::stack::access::Access;
 use crate::stack::nas::{Sim, State};
@@ -108,6 +108,9 @@ pub enum Unsupported {
     Setting(Tag),
     /// The settings could not be read.
     Settings,
+    /// The width of the channel: the build has no room for it, or the radio
+    /// cannot run at its rate.
+    Bandwidth,
 }
 
 impl<E> From<E> for Error<E> {
@@ -165,17 +168,50 @@ impl<'m, R: Radio> Phone<'m, R> {
     pub fn camp(&mut self) -> Result<Camped<'_, R>, Error<R::Error>> {
         let Carrier { centre_hz, ssb_offset } = self.carrier;
         let Memory { receiver, search, prepared, session } = &mut *self.memory;
-        if *prepared != Some(ssb_offset) {
-            search.prepare(ssb_offset);
-            *prepared = Some(ssb_offset);
+        // The search works at the narrow rate, which any radio has. A block
+        // outside that channel is looked for with the radio moved onto it.
+        receiver.change_wave(&mut self.radio, Waveform::NARROW)?;
+        let reach = (Waveform::NARROW.width() / 2 - crate::phy::ssb::WIDTH / 2) as u16;
+        let looked_at = if ssb_offset.unsigned_abs() <= reach {
+            ssb_offset
+        } else if self.radio.shift(ssb_offset as i32 * crate::phy::SUBCARRIER_HZ as i32)? {
+            0
+        } else {
+            return Err(Error::Unsupported(Unsupported::Region));
+        };
+        if *prepared != Some(looked_at) {
+            search.prepare(looked_at);
+            *prepared = Some(looked_at);
         }
-        let (at, cell) = find(&mut self.radio, receiver, search)?.ok_or(Error::NoCell)?;
+        let found = find(&mut self.radio, receiver, search);
+        self.radio.shift(0)?;
+        let (at, cell) = found?.ok_or(Error::NoCell)?;
         if cell.broadcast.mib.barred {
             return Err(Error::Barred);
         }
-        let region = Region::new(&cell, ssb_offset).ok_or(Error::Unsupported(Unsupported::Region))?;
+        // SIB1 comes in the first control region and below it. If that does
+        // not fit in the narrow channel, it is read in the widest one.
+        let region = match Region::new(&cell, ssb_offset) {
+            Some(region) => region,
+            None => {
+                let wide = Waveform::new(Spacing::Khz15, MAX_BLOCKS).ok_or(Error::Unsupported(Unsupported::Region))?;
+                Region::in_wave(&cell, ssb_offset, wide).ok_or(Error::Unsupported(Unsupported::Region))?
+            }
+        };
         let message = receiver.sib1(&mut self.radio, at, &cell, &region, centre_hz)?.ok_or(Error::NoSib1)?;
         let sib1 = Sib1::parse(message.bytes()).map_err(|_| Error::NoSib1)?;
+        // From here on the phone works in the whole channel.
+        let region = match &sib1.access {
+            Some(access) if access.blocks != region.wave.blocks() => {
+                let unsupported = Error::Unsupported(Unsupported::Bandwidth);
+                let wave = Waveform::new(Spacing::Khz15, access.blocks).ok_or(unsupported)?;
+                if !receiver.change_wave(&mut self.radio, wave)? {
+                    return Err(Error::Unsupported(Unsupported::Bandwidth));
+                }
+                Region::in_wave(&cell, ssb_offset, wave).ok_or(Error::Unsupported(Unsupported::Region))?
+            }
+            _ => region,
+        };
         Ok(Camped {
             radio: &mut self.radio,
             receiver,

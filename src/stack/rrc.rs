@@ -103,6 +103,9 @@ pub struct Settings {
     pub unsupported: Option<Tag>,
     /// What to measure and when to report a better neighbour (event A3).
     pub a3: Option<A3>,
+    /// Resource blocks of the phone's own control region, from the edge of
+    /// the channel.
+    pub region_blocks: usize,
 }
 
 /// Report a neighbour when it is better than the serving cell by `offset`
@@ -136,6 +139,7 @@ impl Settings {
             data: None,
             unsupported: None,
             a3: None,
+            region_blocks: crate::phy::pdcch::REGION_BLOCKS,
         }
     }
 
@@ -230,8 +234,15 @@ impl Settings {
                         *p = Some(place);
                     }
                 }
-                // The lowest 24 blocks, in two symbols.
-                Tag::RegionBlocks => check(v == 0b1111 << 41),
+                // Groups of six blocks from the lowest, in two symbols.
+                Tag::RegionBlocks => {
+                    let groups = (v << 19).leading_ones() as usize;
+                    let lowest = groups > 0 && v == ((1u64 << groups) - 1) << (45 - groups);
+                    check(lowest);
+                    if lowest {
+                        self.region_blocks = 6 * groups;
+                    }
+                }
                 Tag::RegionSymbols => check(v == 1),
                 Tag::RegionInterleaved | Tag::RegionId => check(false),
                 // Two places for messages of four elements, or one for eight.

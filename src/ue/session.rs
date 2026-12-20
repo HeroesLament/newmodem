@@ -53,8 +53,6 @@ const AHEAD: usize = 32;
 const KEPT: usize = 4;
 /// Calls to this phone in one slot.
 const CALLS: usize = 4;
-/// Samples in one step of the timing advance.
-const STEP: i64 = 4;
 /// Logical channel of control messages.
 const CONTROL: u8 = 1;
 
@@ -124,6 +122,8 @@ pub struct Session {
     rnti: Rnti,
     /// Samples by which everything is sent early.
     advance: i64,
+    /// Samples in one step of the timing advance, in the cell's channel.
+    step: i64,
     settings: Settings,
     nas: Nas,
     asked_for_session: bool,
@@ -251,7 +251,8 @@ impl Session {
         control.link.send(&control.bearer.wrap(&first));
         Ok(Self {
             rnti: Rnti(address),
-            advance: link.access.advance as i64 + STEP * advance as i64,
+            advance: link.access.advance_in(link.region.wave) + link.region.wave.timing_step() * advance as i64,
+            step: link.region.wave.timing_step(),
             settings: s,
             nas,
             asked_for_session: false,
@@ -307,7 +308,8 @@ impl Session {
     /// The phone has called the cell it was sent to, which answered with how
     /// much earlier to send, as [`Outcome::Connected`](super::Outcome::Connected) has it.
     pub fn arrived(&mut self, link: &Link<'_>, advance: u16) {
-        self.advance = link.access.advance as i64 + STEP * advance as i64;
+        self.step = link.region.wave.timing_step();
+        self.advance = link.access.advance_in(link.region.wave) + self.step * advance as i64;
         // Slots are counted anew there, so is the time since the cell last
         // called: the old cell's slot numbers would make it look long gone.
         self.said = 0;
@@ -627,15 +629,17 @@ impl Session {
         let mut calls = [None; CALLS];
         let mut calls_seen = [None; CALLS];
         let mut count = 0;
-        let own = link.region.own();
+        let own = link.region.own_of(self.settings.region_blocks);
         for region in [&own, link.region] {
             if count > 0 {
                 break;
             }
             let mut bits = [0; Announcement::BITS];
-            region.each(&receiver.slot, (n % 10) as usize, self.rnti, &mut bits, |bits, element| {
-                if let (Some(call), Ok(bits)) = (calls.get_mut(count), bits.try_into()) {
-                    let bits: [u8; Announcement::BITS] = bits;
+            let length = region.message_bits();
+            region.each(&receiver.slot, (n % 10) as usize, self.rnti, &mut bits[..length], |found, element| {
+                if let Some(call) = calls.get_mut(count) {
+                    let mut bits = [0; Announcement::BITS];
+                    bits[..found.len()].copy_from_slice(found);
                     // A large message can sometimes be read from its half.
                     if calls_seen.contains(&Some((bits, element))) {
                         return false;
@@ -649,7 +653,7 @@ impl Session {
         }
         calls.map(|call| {
             let (region, bits, element) = call?;
-            if let Some(p) = Permission::parse(&bits) {
+            if let Some(p) = Permission::parse(&bits, &region) {
                 tally::count(Count::Granted);
                 self.asked = 0;
                 // Commands add up (TS 38.213, section 7.1.1), within what a
@@ -720,7 +724,7 @@ impl Session {
             let (channel, bytes) = match part {
                 Part::Other(channel, bytes) => (channel, bytes),
                 Part::Advance(steps) => {
-                    self.advance += STEP * steps as i64;
+                    self.advance += self.step * steps as i64;
                     continue;
                 }
                 _ => continue,

@@ -465,7 +465,9 @@ fn storm(quiet: &str, slot: &str, frame: &str, offset: i16, centre_hz: u32) -> i
                 }) as u32;
                 let mut grid = Box::new(Slot::ZERO);
                 grid.load(&mixed, 0..region.symbols(), tuning);
-                told += region.find(&grid, 1, Rnti::SYSTEM, &mut [0; Announcement::BITS]).is_some() as u32;
+                told += region
+                    .find(&grid, 1, Rnti::SYSTEM, &mut [0; Announcement::BITS][..region.message_bits()])
+                    .is_some() as u32;
                 stormy += read as u32;
                 calm += (read && still) as u32;
             }

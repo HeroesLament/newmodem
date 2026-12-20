@@ -30,13 +30,22 @@ pub struct Access {
     pub resources: u8,
     /// Identity for that channel, if not that of the cell.
     pub hopping_id: Option<u16>,
-    /// Samples by which everything is sent early, however near the cell is.
+    /// Samples at the narrow rate by which everything is sent early, however
+    /// near the cell is.
     pub advance: u16,
     /// Who sends when.
     pub turns: Turns,
     /// Resource blocks of the channel, both ways: the carrier, which the first
     /// part of the bandwidth covers whole.
     pub blocks: usize,
+}
+
+impl Access {
+    /// [`advance`](Self::advance) in samples of `wave`.
+    pub fn advance_in(&self, wave: crate::phy::Waveform) -> i64 {
+        let narrow = crate::phy::Waveform::NARROW.sample_rate_hz() as i64;
+        self.advance as i64 * wave.sample_rate_hz() as i64 / narrow
+    }
 }
 
 /// How down and uplink take turns.

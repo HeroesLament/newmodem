@@ -166,6 +166,12 @@ impl Waveform {
         7 << self.spacing.mu()
     }
 
+    /// Samples in one step of the timing advance, 16 * 64 Tc at any
+    /// spacing (TS 38.213, section 4.2).
+    pub const fn timing_step(self) -> i64 {
+        self.fft() as i64 / 128
+    }
+
     /// Hertz between the transform's bins: the spacing.
     pub const fn bin_hz(self) -> u32 {
         self.spacing.hz()

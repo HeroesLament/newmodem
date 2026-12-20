@@ -41,11 +41,12 @@ fn finds_the_announcement() {
     let mut grid = Slot::ZERO;
     grid.load(&slot(), 0..14, TUNING);
     let mut bits = [0; Announcement::BITS];
-    assert_eq!(region.find(&grid, 1, Rnti::SYSTEM, &mut bits), Some(0));
+    let length = region.message_bits();
+    assert_eq!(region.find(&grid, 1, Rnti::SYSTEM, &mut bits[..length]), Some(0));
     assert!(Announcement::parse(&bits, REGION_BLOCKS).is_some());
     // Not for anyone else, and not in any other slot.
-    assert_eq!(region.find(&grid, 1, Rnti(1), &mut bits), None);
-    assert_eq!(region.find(&grid, 0, Rnti::SYSTEM, &mut bits), None);
+    assert_eq!(region.find(&grid, 1, Rnti(1), &mut bits[..length]), None);
+    assert_eq!(region.find(&grid, 0, Rnti::SYSTEM, &mut bits[..length]), None);
 }
 
 #[test]

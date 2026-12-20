@@ -188,6 +188,17 @@ impl Pace {
         n
     }
 
+    /// The same for a radio that samples `wave` from now on: the times are
+    /// counted again at its rate. Only spacings the same as before keep the
+    /// slot numbers right.
+    pub fn in_new_wave(self, wave: Waveform) -> Self {
+        let (old, new) = (self.wave.sample_rate_hz() as i128, wave.sample_rate_hz() as i128);
+        let scale = |x: i64| (x as i128 * new / old) as i64;
+        let variance = |x: i64| (x as i128 * new * new / (old * old)).max(1) as i64;
+        let time = Followed { variance: variance(self.time.variance), ..self.time };
+        Self { wave, start: scale(self.start), time, ..self }
+    }
+
     /// The signal the radio samples.
     pub const fn wave(&self) -> Waveform {
         self.wave

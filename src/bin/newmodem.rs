@@ -49,7 +49,9 @@ const USAGE: &str = "usage: newmodem scan BASE_STATION:PORT LISTEN:PORT SSB_OFFS
           With the command `move CONTROL_1:PORT CONTROL_2:PORT [PROGRAM...]`
           the board registers by its own radio and stays; two seconds after it
           is online PROGRAM is run with the number of the other cell, 1 or 2,
-          and the base station of its cell is asked to hand it over to that";
+          and the base station of its cell is asked to hand it over to that
+The simulated radio runs at 7.68 MS/s, or at NEWMODEM_ZMQ_HZ if that is set
+to the base station's rate";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -160,7 +162,7 @@ fn finish(result: Result<bool, Error>) -> ExitCode {
 }
 
 fn capture(station: &str, listen: &str, offset: i16, length: usize, file: &str) -> Result<bool, Error> {
-    let mut radio = SimulatedRadio::connect(station, listen)?;
+    let mut radio = connect(station, listen)?;
     let mut burst = vec![Sample::ZERO; MAX_BURST];
     let mut search = Box::new(Search::new(offset));
     let Some((at, cell)) = search.run(&mut radio, &mut burst, 6)? else {
@@ -187,7 +189,7 @@ fn sib1(
     then: Then,
     storm: Option<(Vec<u8>, f64)>,
 ) -> Result<bool, Error> {
-    let radio = Storm::new(SimulatedRadio::connect(station, listen)?, storm);
+    let radio = Storm::new(connect(station, listen)?, storm);
     let mut memory = Box::new(Memory::new());
     let mut phone = Phone::new(radio, &mut memory, Carrier { centre_hz, ssb_offset: offset });
     let ms = |from: SampleTime, to: SampleTime| (to - from) / SLOT as u64;
@@ -252,7 +254,7 @@ fn move_over(stations: [&str; 4], carrier: Carrier, sim: Sim, there: [u8; 4], co
     const ALL: u64 = 6_000;
 
     let [station, listen, other, other_listen] = stations;
-    let radio = SimulatedRadio::connect(station, listen)?.with_other(other, other_listen)?;
+    let radio = connect(station, listen)?.with_other(other, other_listen)?;
     let mut memory = Box::new(Memory::new());
     let mut phone = Phone::new(radio, &mut memory, carrier);
     let camped = match phone.camp() {
@@ -438,6 +440,35 @@ impl Radio for Storm {
     fn transmit(&mut self, at: SampleTime, burst: &[Sample]) -> Result<(), Error> {
         self.radio.transmit(at, burst)
     }
+
+    fn sample_rate_hz(&self) -> u32 {
+        self.radio.sample_rate_hz()
+    }
+
+    fn shift(&mut self, hz: i32) -> Result<bool, Error> {
+        self.radio.shift(hz)
+    }
+
+    fn set_sample_rate_hz(&mut self, hz: u32) -> Result<bool, Error> {
+        self.radio.set_sample_rate_hz(hz)
+    }
+}
+
+/// The simulated radio, at the rate the base station runs at: 7.68 MS/s
+/// unless `NEWMODEM_ZMQ_HZ` says otherwise.
+fn connect(station: &str, listen: &str) -> Result<SimulatedRadio, Error> {
+    let radio = SimulatedRadio::connect(station, listen)?;
+    let Some(hz) = std::env::var("NEWMODEM_ZMQ_HZ").ok().and_then(|hz| hz.parse().ok()) else {
+        return Ok(radio);
+    };
+    // Searching is done in the narrow channel; the phone widens it when the
+    // cell says it is wider.
+    let mut radio = radio.at_rate(hz);
+    let narrow = nrwave::phy::Waveform::NARROW.sample_rate_hz();
+    if !radio.set_sample_rate_hz(narrow)? {
+        eprintln!("newmodem: {hz} Hz is not {narrow} Hz times a power of two");
+    }
+    Ok(radio)
 }
 
 /// What to do with a cell whose SIB1 was read.
@@ -471,7 +502,7 @@ impl Line for Pipe {
 }
 
 fn lend(station: &str, listen: &str) -> Result<(), Error> {
-    let mut radio = SimulatedRadio::connect(station, listen)?;
+    let mut radio = connect(station, listen)?;
     match remote::serve(&mut radio, &mut Pipe, |e| eprintln!("radio: {e}")) {
         Err(e) if e.kind() != io::ErrorKind::UnexpectedEof => Err(e.into()),
         _ => Ok(()),
@@ -592,7 +623,7 @@ fn board(port: &str, card: &[u8], command: &[&str]) -> io::Result<()> {
 }
 
 fn scan(station: &str, listen: &str, offset: i16, count: u32, file: Option<&str>) -> Result<bool, Error> {
-    let mut radio = SimulatedRadio::connect(station, listen)?;
+    let mut radio = connect(station, listen)?;
     let mut search = Box::new(Search::new(offset));
     let mut burst = vec![Sample::ZERO; MAX_BURST];
     let mut first: Option<(SampleTime, Cell)> = None;

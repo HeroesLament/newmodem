@@ -106,6 +106,8 @@ pub fn scatter(rest: &[Bytes], checks: &[Check], message: &mut [Bytes], soft: &m
 /// Multiplies the samples from `x` by those of `table` and all by `turn`, and
 /// halves them, so that nothing can overflow. `x` starts anywhere and has at
 /// least 4 samples more than a symbol, which the vector version may read.
+// On the ESP32-S3 the vector version takes its place.
+#[cfg_attr(all(feature = "esp32s3", target_arch = "xtensa"), allow(dead_code))]
 pub(crate) fn shift(x: &[Sample], table: &Symbol, turn: &Sample, out: &mut Symbol) {
     assert!(x.len() >= FFT_SIZE + 4);
     for ((out, &x), &w) in out.0[..FFT_SIZE].iter_mut().zip(x).zip(&table.0) {

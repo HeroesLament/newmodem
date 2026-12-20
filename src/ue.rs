@@ -8,7 +8,7 @@ use crate::phy::grid::{Slot, Span, Tuning, RECORDING, SYMBOLS};
 use crate::phy::ldpc::{Decoder, Kept, Redundancy};
 use crate::phy::pdcch::{Announcement, Assignment, Region, Rnti};
 use crate::phy::pdsch::{default_span, Block, BYTES_MAX};
-use crate::phy::prach::PREAMBLE;
+use crate::phy::prach::preamble_len;
 use crate::phy::pucch::{Place, Report};
 use crate::phy::pusch::{Acks, Encoder, Grant, Sender};
 use crate::phy::search::{Cell, Search};
@@ -16,7 +16,7 @@ use crate::phy::ssb::{self, Sss, SYNC_FIRST, SYNC_LEN};
 use crate::phy::track::Pace;
 use crate::phy::uplink::{slot_samples, start, Modulator};
 use crate::phy::Pci;
-use crate::phy::{Aligned, EARLY, SLOT};
+use crate::phy::{Aligned, Waveform, EARLY, SLOT};
 
 use crate::radio::{Radio, Sample, SampleTime};
 use crate::stack::access::Access;
@@ -116,6 +116,21 @@ impl Receiver {
         Ok(Some((at, cell)))
     }
 
+    /// Goes over to `wave`, with the radio at its rate. False if the radio
+    /// cannot run at it.
+    ///
+    /// # Errors
+    /// Passes on errors of the radio.
+    pub fn change_wave<R: Radio>(&mut self, radio: &mut R, wave: Waveform) -> Result<bool, R::Error> {
+        let rate = wave.sample_rate_hz();
+        if rate != radio.sample_rate_hz() && !radio.set_sample_rate_hz(rate)? {
+            return Ok(false);
+        }
+        self.pace = self.pace.in_new_wave(wave);
+        (self.rest, self.loaded) = ((SampleTime(0), 0..0), false);
+        Ok(true)
+    }
+
     /// The last slot recorded.
     pub fn recording(&self) -> &[Sample; RECORDING] {
         &self.recording.0
@@ -137,7 +152,12 @@ impl Receiver {
         centre_hz: u32,
     ) -> Result<Option<Message>, R::Error> {
         let frame = cell.broadcast.frame;
-        self.pace = Pace::new(centre_hz, frame, at.0 as i64 + cell.frame_start as i64, cell.frequency_offset_hz);
+        // The cell was found at the narrow rate; the region may be wider.
+        let start = at.0 as i64 + cell.frame_start as i64;
+        self.pace = Pace::new(centre_hz, frame, start, cell.frequency_offset_hz).in_new_wave(region.wave);
+        if !self.change_wave(radio, region.wave)? {
+            return Ok(None);
+        }
         // SIB1 is announced in even frames only.
         let even = frame as u64 + frame as u64 % 2;
         // SIB1 may come in either of two slots in a row, and there is no time
@@ -179,7 +199,8 @@ impl Receiver {
         }
         let number = (n % 10) as usize;
         let mut bits = [0; Announcement::BITS];
-        if link.region.find(&self.slot, number, Rnti::SYSTEM, &mut bits).is_none() {
+        let length = link.region.message_bits();
+        if link.region.find(&self.slot, number, Rnti::SYSTEM, &mut bits[..length]).is_none() {
             return Ok(None);
         }
         self.fetch(radio)?;
@@ -204,7 +225,7 @@ impl Receiver {
         self.loaded = false;
         self.slot.load(&self.recording.0, 0..region.symbols(), tuning);
         let mut bits = [0; Announcement::BITS];
-        region.find(&self.slot, number, Rnti::SYSTEM, &mut bits)?;
+        region.find(&self.slot, number, Rnti::SYSTEM, &mut bits[..region.message_bits()])?;
         self.announced(&bits, n, region, tuning)
     }
 
@@ -286,7 +307,10 @@ impl Receiver {
             return Ok(None);
         }
         let mut bits = [0; Announcement::BITS];
-        let Some(element) = link.region.find(&self.slot, (n % 10) as usize, rnti, &mut bits) else { return Ok(None) };
+        let length = link.region.message_bits();
+        let Some(element) = link.region.find(&self.slot, (n % 10) as usize, rnti, &mut bits[..length]) else {
+            return Ok(None);
+        };
         self.fetch(radio)?;
         Ok(Some((bits, element)))
     }
@@ -469,13 +493,14 @@ impl Receiver {
         let Link { access, region, .. } = *link;
         // The preamble takes a while to make, so it comes before its time is
         // chosen.
-        let burst = &mut self.recording.0[..PREAMBLE];
-        access.occasions.write(preamble, burst);
+        let wave = self.pace.wave();
+        let burst = &mut self.recording.0[..preamble_len(wave)];
+        access.occasions.write_in(wave, preamble, burst);
         let first = self.pace.after(radio.now()) + LEAD;
         let Some(sent) = (first..).find(|n| access.occasions.at(n / 10, (n % 10) as usize)) else {
             return Ok(Outcome::NoAnswer);
         };
-        radio.transmit(self.pace.slot(sent, -(access.advance as i64)), burst)?;
+        radio.transmit(self.pace.slot(sent, -access.advance_in(wave)), burst)?;
 
         // The answer.
         let caller = Rnti(access.occasions.address());
@@ -498,7 +523,7 @@ impl Receiver {
         let Some((answered, answer)) = answer else { return Ok(Outcome::NoAnswer) };
 
         // The request, in the block that came with the answer.
-        let advance = access.advance as i64 + 4 * answer.advance as i64;
+        let advance = access.advance_in(region.wave) + region.wave.timing_step() * answer.advance as i64;
         let address = Rnti(answer.address);
         let unheard = Outcome::NotHeard { address: answer.address, advance: answer.advance };
         let Some((span, delay)) = access.uplink[answer.time as usize] else { return Ok(unheard) };
@@ -568,7 +593,9 @@ impl Receiver {
         let mut last = None;
         for n in n + 1..=n + access.contention as u64 {
             let Some((bits, element)) = self.listen(radio, link, n, address)? else { continue };
-            let Some(assignment) = Assignment::parse(&bits, element, region) else { continue };
+            let Some(assignment) = Assignment::parse(&bits, element, region) else {
+                continue;
+            };
             let place = assignment.place;
             let Some(span) = access.downlink[place.time as usize] else { continue };
             // A block that was good already is sent again if the answer got

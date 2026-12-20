@@ -9,7 +9,7 @@ use super::pbch::{DmrsPosition, Spacing};
 use super::polar::Code;
 use super::search::Cell;
 use super::waveform::Waveform;
-use super::{parts, vectors, vectors_mut, Pci};
+use super::{parts, vectors, vectors_mut, Pci, MAX_BLOCKS};
 use crate::radio::Sample;
 
 /// Identity a message on the control channel is addressed to.
@@ -24,6 +24,17 @@ impl Rnti {
 /// Resource blocks of the first control region.
 pub const REGION_BLOCKS: usize = 24;
 
+/// Most resource blocks of any control region: whole groups of six that fit
+/// the widest channel.
+pub const MAX_REGION_BLOCKS: usize = MAX_BLOCKS / 6 * 6;
+
+/// Bits that number the blocks of a channel of `blocks` (TS 38.214, section
+/// 5.1.2.2.2).
+pub const fn block_bits(blocks: usize) -> usize {
+    let values = blocks * (blocks + 1) / 2;
+    (usize::BITS - (values - 1).leading_zeros()) as usize
+}
+
 /// The first control region (CORESET 0), where everyone looks for SIB1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Region {
@@ -35,6 +46,8 @@ pub struct Region {
     slot: usize,
     /// Blocks of the data channel that goes with it, from `first`.
     pub(crate) channel: usize,
+    /// Resource blocks of the region itself, a multiple of six.
+    blocks: usize,
     /// True if its elements are dealt out over all of it, and messages may be
     /// of any size. If not, all have four elements.
     dealt: bool,
@@ -86,6 +99,7 @@ impl Region {
             pci: cell.pci,
             slot: slot + cell.ssb_index as usize,
             channel: REGION_BLOCKS,
+            blocks: REGION_BLOCKS,
             dealt: true,
             dmrs_position: mib.dmrs_position,
             wave,
@@ -94,7 +108,7 @@ impl Region {
 
     /// Elements of the region.
     pub fn elements(&self) -> usize {
-        REGION_BLOCKS * self.symbols / 6
+        self.blocks * self.symbols / 6
     }
 
     #[cfg(test)]
@@ -105,6 +119,7 @@ impl Region {
             pci,
             slot: 0,
             channel: REGION_BLOCKS,
+            blocks: REGION_BLOCKS,
             dealt: true,
             dmrs_position: DmrsPosition::Symbol2,
             ssb: 30,
@@ -125,7 +140,34 @@ impl Region {
     /// large one, and the whole
     /// channel for data.
     pub fn own(&self) -> Self {
-        Self { first: 0, symbols: 2, slot: 0, channel: self.wave.blocks(), dealt: false, ..*self }
+        self.own_of(REGION_BLOCKS)
+    }
+
+    /// [`own`](Self::own), for a region of `blocks` from the edge of the
+    /// channel. Fewer than asked if they do not fit.
+    pub fn own_of(&self, blocks: usize) -> Self {
+        let blocks = blocks.min(self.wave.blocks().min(MAX_REGION_BLOCKS) / 6 * 6);
+        Self { first: 0, symbols: 2, slot: 0, channel: self.wave.blocks(), blocks, dealt: false, ..*self }
+    }
+
+    /// Length of the messages to look for in the region: those about the
+    /// downlink (format 1_0) and the uplink (format 0_0) are made as long as
+    /// each other, in the common region as long as the first (TS 38.212,
+    /// section 7.3.1.0).
+    pub fn message_bits(&self) -> usize {
+        let down = 28 + block_bits(self.channel);
+        let up = 20 + block_bits(self.wave.blocks());
+        if self.dealt {
+            down
+        } else {
+            down.max(up)
+        }
+    }
+
+    /// Bits that number the blocks of the downlink and of the uplink in its
+    /// messages.
+    pub(crate) fn block_fields(&self) -> (usize, usize) {
+        (block_bits(self.channel), block_bits(self.wave.blocks()))
     }
 
     /// First subcarrier of the region in the grid.
@@ -181,7 +223,7 @@ impl Region {
     ) -> Option<usize> {
         let pilots: [Pilots; 3] = core::array::from_fn(|l| {
             if l < self.symbols {
-                Pilots::new(slot.row(l), self.first, signs(number, l, self.pci.get() as u32, 0))
+                Pilots::new(slot.row(l), self.first, self.blocks, signs(number, l, self.pci.get() as u32, 0))
             } else {
                 Pilots([Sample::ZERO; PILOTS + 4])
             }
@@ -197,9 +239,12 @@ impl Region {
         // The size that the cell is most likely to use comes first. The
         // elements of a message that was found hold no other, which saves
         // decoding its halves, or what it is half of, in vain.
-        let sizes = if self.dealt { &[(4, 4), (8, 2), (16, 1)][..] } else { &[(8, 1), (4, 2)] };
+        // In its own region, where the places depend on the phone's
+        // address and the slot, all of them are tried.
+        let sizes = if self.dealt { &[(4, 4), (8, 2), (16, 1)][..] } else { &[(8, 0), (4, 0)] };
         let mut taken = 0u64;
         for &(size, tries) in sizes.iter().filter(|s| s.0 <= elements) {
+            let tries = if tries == 0 { elements / size } else { tries };
             let mut last = None;
             for m in 0..tries {
                 let first = size * (m * elements / (size * tries) % (elements / size));
@@ -232,7 +277,7 @@ impl Region {
     fn groups(&self, elements: core::ops::Range<usize>) -> u32 {
         // Elements are dealt out in two rows, then shifted by the identity of
         // the cell.
-        let groups = REGION_BLOCKS / self.group_blocks();
+        let groups = self.blocks / self.group_blocks();
         if !self.dealt {
             return elements.fold(0, |all, x| all | 1 << x);
         }
@@ -242,18 +287,18 @@ impl Region {
 
     fn blocks(&self, groups: u32) -> impl Iterator<Item = usize> + Clone {
         let size = self.group_blocks();
-        (0..REGION_BLOCKS).filter(move |b| groups >> (b / size) & 1 == 1)
+        (0..self.blocks).filter(move |b| groups >> (b / size) & 1 == 1)
     }
 
     /// For each block: the products of neighbouring reference subcarriers
     /// added up, and their power, with the scale to undo.
-    fn sums(&self, pilots: &[Pilots; 3]) -> ([[i32; 3]; REGION_BLOCKS], u32) {
+    fn sums(&self, pilots: &[Pilots; 3]) -> ([[i32; 3]; MAX_REGION_BLOCKS], u32) {
         // All sums have to fit 32 bits: 9 products of 11 bits and a sign each,
         // for 24 blocks.
         let all = pilots.iter().flat_map(|p| &p.0);
         let size = all.fold(0, |m, p| m | (p.re ^ p.re >> 15) | (p.im ^ p.im >> 15));
         let shift = (16 - (size as u16).leading_zeros()).saturating_sub(11);
-        let mut sums = [[0; 3]; REGION_BLOCKS];
+        let mut sums = [[0; 3]; MAX_REGION_BLOCKS];
         for pilots in &pilots[..self.symbols] {
             for (sum, p) in sums.iter_mut().zip(pilots.0.chunks_exact(3)) {
                 let [a, b, c] = [0, 1, 2].map(|i| ((p[i].re >> shift) as i32, (p[i].im >> shift) as i32));
@@ -268,13 +313,13 @@ impl Region {
     /// Mean power of the channel in `groups`, or `None` if nothing like a
     /// reference signal is there. Neighbours see about the same channel, so
     /// that their products add up only if what was sent is as expected.
-    fn power(&self, (sums, scale): &([[i32; 3]; REGION_BLOCKS], u32), groups: u32) -> Option<u32> {
-        let (mut sum, mut count) = ([0; 3], 0);
+    fn power(&self, (sums, scale): &([[i32; 3]; MAX_REGION_BLOCKS], u32), groups: u32) -> Option<u32> {
+        let (mut sum, mut count) = ([0i64; 3], 0);
         for block in self.blocks(groups) {
-            sum.iter_mut().zip(&sums[block]).for_each(|(sum, &v)| *sum += v);
-            count += 3 * self.symbols as i32;
+            sum.iter_mut().zip(&sums[block]).for_each(|(sum, &v)| *sum += v as i64);
+            count += 3 * self.symbols as i64;
         }
-        let [re, im, power] = sum.map(i64::from);
+        let [re, im, power] = sum;
         // Two products for three powers: a clean signal gives 2/3, and noise
         // next to nothing. A third is half way.
         let there = power > 0 && 9 * (re * re + im * im) > power * power;
@@ -303,7 +348,7 @@ impl Region {
         for (l, pilots) in pilots[..self.symbols].iter().enumerate() {
             let row = slot.row(l);
             let channel = pilots.channel(self.group_blocks());
-            let mut all = [Bytes::ZERO; 12 * REGION_BLOCKS / 8];
+            let mut all = [Bytes::ZERO; 12 * MAX_REGION_BLOCKS / 8];
             let from = self.first / 4;
             let shift = soft_shift(power) as i32 - 2 * (halvings(l) - halvings(0));
             kernel::demap(&row.lanes()[from..], channel.lanes(), shift.max(0) as u32, &mut all);
@@ -336,7 +381,7 @@ impl Region {
 }
 
 /// Reference subcarriers of the region in one symbol.
-const PILOTS: usize = 3 * REGION_BLOCKS;
+const PILOTS: usize = 3 * MAX_REGION_BLOCKS;
 
 /// The channel at the reference subcarriers of one symbol: 1, 5 and 9 of each
 /// block. Four more at the end are silent.
@@ -344,9 +389,11 @@ const PILOTS: usize = 3 * REGION_BLOCKS;
 struct Pilots([Sample; PILOTS + 4]);
 
 impl Pilots {
-    fn new(row: &Row, first: usize, signs: [u8; PILOTS / 4]) -> Self {
+    /// Those of a region of `blocks` starting at subcarrier `first`; silent
+    /// beyond it.
+    fn new(row: &Row, first: usize, blocks: usize, signs: [u8; PILOTS / 4]) -> Self {
         let mut pilots = Self([Sample::ZERO; PILOTS + 4]);
-        let places = row.0[first..first + 4 * PILOTS].chunks_exact(4);
+        let places = row.0[first..first + 12 * blocks].chunks_exact(4);
         pilots.0.iter_mut().zip(places).for_each(|(p, y)| *p = y[1]);
         kernel::unsign(vectors_mut(&mut pilots.0), &signs);
         pilots
@@ -409,21 +456,24 @@ pub struct Announcement {
 }
 
 impl Announcement {
-    /// Length of the message for system information in a region of 24 blocks.
-    pub const BITS: usize = 37;
+    /// Room for the longest message of any region: those about the
+    /// downlink in the widest channel. Those of a region are
+    /// [`Region::message_bits`] long.
+    pub const BITS: usize = 28 + block_bits(MAX_BLOCKS);
 
     /// Reads the message about a channel of `size` blocks. `None` if its blocks
     /// do not fit.
     pub fn parse(bits: &[u8; Self::BITS], size: usize) -> Option<Self> {
         let number = |from: usize, n: usize| bits[from..from + n].iter().fold(0usize, |v, &b| v << 1 | b as usize);
-        let (first_block, blocks) = start_and_length(number(0, 9), size)?;
+        let f = block_bits(size);
+        let (first_block, blocks) = start_and_length(number(0, f), size)?;
         Some(Self {
             first_block,
             blocks,
-            time: number(9, 4) as u8,
-            spread: bits[13] == 1,
-            rate: number(14, 5) as u8,
-            version: number(19, 2) as u8,
+            time: number(f, 4) as u8,
+            spread: bits[f + 4] == 1,
+            rate: number(f + 5, 5) as u8,
+            version: number(f + 10, 2) as u8,
         })
     }
 }
@@ -456,18 +506,19 @@ impl Assignment {
         }
         // But for the first bit and one for new data, it starts like an
         // announcement.
+        let f = region.block_fields().0;
         let mut place = [0; Announcement::BITS];
-        place[..19].copy_from_slice(&bits[1..20]);
-        place[19..21].copy_from_slice(&bits[21..23]);
+        place[..f + 10].copy_from_slice(&bits[1..f + 11]);
+        place[f + 10..f + 12].copy_from_slice(&bits[f + 12..f + 14]);
         let number = |from: usize, n: usize| bits[from..from + n].iter().fold(0usize, |v, &b| v << 1 | b as usize);
         Some(Self {
             place: Announcement::parse(&place, region.channel)?,
-            new_data: bits[20] == 1,
-            process: number(23, 4) as u8,
+            new_data: bits[f + 11] == 1,
+            process: number(f + 14, 4) as u8,
             // TS 38.213, section 9.2.1.
-            resource: 2 * element / region.elements() + 2 * number(31, 3),
-            indicator: number(31, 3),
-            delay: number(34, 3) + 1,
+            resource: 2 * element / region.elements() + 2 * number(f + 22, 3),
+            indicator: number(f + 22, 3),
+            delay: number(f + 25, 3) + 1,
         })
     }
 }
@@ -492,18 +543,19 @@ pub struct Permission {
 }
 
 impl Permission {
-    /// Reads the message. `None` if it is of another kind, or lets the block
-    /// hop.
-    pub fn parse(bits: &[u8; Announcement::BITS]) -> Option<Self> {
+    /// Reads the message found in `region`. `None` if it is of another
+    /// kind, or lets the block hop.
+    pub fn parse(bits: &[u8; Announcement::BITS], region: &Region) -> Option<Self> {
         let number = |from: usize, n: usize| bits[from..from + n].iter().fold(0usize, |v, &b| v << 1 | b as usize);
-        (bits[0] == 0 && bits[14] == 0).then(|| Self {
-            blocks: number(1, 9),
-            time: number(10, 4),
-            rate: number(15, 5) as u8,
-            new_data: bits[20] == 1,
-            version: number(21, 2) as u8,
-            process: number(23, 4) as u8,
-            power: [-1, 0, 1, 3][number(27, 2)],
+        let f = region.block_fields().1;
+        (bits[0] == 0 && bits[f + 5] == 0).then(|| Self {
+            blocks: number(1, f),
+            time: number(f + 1, 4),
+            rate: number(f + 6, 5) as u8,
+            new_data: bits[f + 11] == 1,
+            version: number(f + 12, 2) as u8,
+            process: number(f + 14, 4) as u8,
+            power: [-1, 0, 1, 3][number(f + 18, 2)],
         })
     }
 }
@@ -521,7 +573,7 @@ mod tests {
                 } else {
                     24 * (24 - blocks + 1) + 23 - first_block
                 };
-                let mut bits = [0; 37];
+                let mut bits = [0; Announcement::BITS];
                 for (i, bit) in bits[..9].iter_mut().enumerate() {
                     *bit = (value >> (8 - i) & 1) as u8;
                 }
@@ -529,5 +581,21 @@ mod tests {
                 assert_eq!((a.first_block, a.blocks), (first_block, blocks));
             }
         }
+    }
+
+    #[test]
+    fn messages_are_as_long_as_the_standard_says() {
+        assert_eq!([24, 25, 51, 52, 106, 273].map(block_bits), [9, 9, 11, 11, 13, 16]);
+        let pci = Pci::new(1).unwrap();
+        // The common region: as long as the message about the downlink, with
+        // the uplink message filled up to it.
+        assert_eq!(Region::for_tests(pci).message_bits(), 37);
+        let wide = Region::for_tests(pci)
+            .in_wave_for_tests(Waveform::new(super::super::waveform::Spacing::Khz15, 52).unwrap());
+        assert_eq!(wide.message_bits(), 37);
+        // The phone's own: the downlink of 52 blocks takes 11 bits.
+        assert_eq!(wide.own_of(48).message_bits(), 39);
+        assert_eq!(wide.own_of(48).elements(), 16);
+        assert_eq!(Region::for_tests(pci).own().message_bits(), 37);
     }
 }
