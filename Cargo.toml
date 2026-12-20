@@ -32,6 +32,10 @@ name = "newmodem"
 required-features = ["zmq"]
 
 [[bin]]
+name = "newmodem-lab"
+required-features = ["zmq"]
+
+[[bin]]
 name = "air"
 required-features = ["std"]
 
