@@ -28,3 +28,19 @@ name = "banks"
 opt-level = 2
 lto = true
 codegen-units = 1
+
+[features]
+iron5g = ["dep:iron5g-interop", "dep:esp-alloc"]
+
+[dependencies.iron5g-interop]
+path = "../integration/iron5g"
+optional = true
+
+[dependencies.esp-alloc]
+version = "0.11"
+features = ["esp32s3"]
+optional = true
+
+[[bin]]
+name = "iron5g"
+required-features = ["iron5g"]

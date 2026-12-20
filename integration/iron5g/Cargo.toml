@@ -1,0 +1,12 @@
+[package]
+name = "iron5g-interop"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+
+[workspace]
+
+[dependencies]
+nrwave = { path = "../.." }
+sw-nr = { git = "https://github.com/miolini/iron5g", rev = "189993c7741809320684bfa440250d1ea71d62f8", default-features = false }

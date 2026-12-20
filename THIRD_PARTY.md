@@ -4,6 +4,12 @@ nrwave and newmodem are licensed MIT OR Apache-2.0 (see `LICENSE-MIT` and
 `LICENSE-APACHE`). The items below come from elsewhere, or were informed by
 other projects, and keep their own terms.
 
+## Iron5G (MIT)
+
+The optional USB integration links the `sw-nr` and `sw-ntn-geo` crates from
+[Iron5G](https://github.com/miolini/iron5g/tree/189993c7741809320684bfa440250d1ea71d62f8).
+Copyright (c) 2026 Artem Andreenko. See [the MIT license](LICENSES/Iron5G-MIT.txt).
+
 ## Tables transcribed from OCUDU (BSD-3-Clause-Open-MPI)
 
 The values are 3GPP's. They were transcribed from OCUDU's copy of the tables:

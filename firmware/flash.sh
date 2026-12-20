@@ -11,7 +11,11 @@ main() {
 
   # shellcheck disable=SC1090
   source ~/export-esp.sh
-  cargo build --release
+  if [[ $program == iron5g ]]; then
+    cargo build --release --locked --features iron5g --bin iron5g
+  else
+    cargo build --release
+  fi
 
   esptool --chip esp32s3 elf2image --flash-mode dio --flash-freq 80m --flash-size 16MB \
     --output "$image" "target/xtensa-esp32s3-none-elf/release/$program"

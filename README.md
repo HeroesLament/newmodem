@@ -64,6 +64,13 @@ cargo +esp build --release --target xtensa-esp32s3-none-elf \
   -Zbuild-std=core --features esp32s3                    # for the ESP32-S3
 ```
 
+## Optional Iron5G UE
+
+[Iron5G over USB](integration/iron5g/README.md) runs a separate UE image
+on the ESP32-S3 with a simulated PHY, gNodeB and core on the host. It can
+also run entirely on a Mac or in an ARM64 Linux VM. The default phone and
+its on-air path are unchanged.
+
 ## The firmware
 
 `firmware/` is newmodem for an ESP32-S3 board with 16 MB of flash and PSRAM.
