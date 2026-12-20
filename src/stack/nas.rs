@@ -60,6 +60,51 @@ pub enum State {
     Refused(u8),
 }
 
+/// The UE network layer used by the RRC session. One slot on this radio is 1 ms.
+pub trait Network: Sized {
+    /// Start initial registration and return its first NAS message.
+    fn begin(sim: Sim) -> Option<(Self, Packet)>;
+    /// Current registration and data session state.
+    fn state(&self) -> State;
+    /// Key for the serving cell.
+    fn cell_key(&self) -> Option<Hash>;
+    /// Derive the next handover key.
+    fn hop(&self, last: &Hash) -> Option<Hash>;
+    /// Process one downlink NAS message and return the first reply.
+    fn receive(&mut self, message: &[u8]) -> Option<Packet>;
+    /// Request the IPv4 data session after registration.
+    fn connect(&mut self) -> Option<Packet>;
+    /// Run any timers for the current radio slot.
+    fn tick(&mut self, _slot: u64) {}
+    /// Additional messages produced by timers or a downlink.
+    fn pending(&mut self) -> Option<Packet> {
+        None
+    }
+}
+
+impl Network for Nas {
+    fn begin(sim: Sim) -> Option<(Self, Packet)> {
+        let nas = Self::new(sim);
+        let first = nas.register();
+        Some((nas, first))
+    }
+    fn state(&self) -> State {
+        self.state()
+    }
+    fn cell_key(&self) -> Option<Hash> {
+        self.cell_key()
+    }
+    fn hop(&self, last: &Hash) -> Option<Hash> {
+        self.hop(last)
+    }
+    fn receive(&mut self, message: &[u8]) -> Option<Packet> {
+        self.receive(message)
+    }
+    fn connect(&mut self) -> Option<Packet> {
+        self.connect()
+    }
+}
+
 /// The phone's side of the talk.
 #[derive(Debug)]
 pub struct Nas {

@@ -1,4 +1,58 @@
-# Iron5G UE over USB
+# Iron5G UE on the ESP32-S3
+
+## On air with the board's radio
+
+The `iron5g-air` feature builds the existing `newmodem` firmware with
+[AirNas](src/air.rs). It runs Iron5G's `UeNas` for 5G-AKA, NAS security,
+registration, IPv4 session establishment and access key derivation.
+The [on-air loop](../../firmware/src/phone.rs) uses the board's `Own` radio
+and newmodem's PHY, MAC, RLC, PDCP and RRC. The cell controls the grants.
+The 15 kHz radio clock advances NAS timers in milliseconds. The allocator
+uses PSRAM after the sample and transmit buffers and the program shadow.
+
+This profile uses a lab SIM with a two-digit MNC, a fresh simulated USIM
+sequence counter per connection, DNN `internet` and slice SST 1. The original
+phone remains the default. The fixed-block `UeModem` simulation is separate
+from the on-air profile.
+
+From the repository root with the [ESP toolchain](../../README.md#the-firmware)
+loaded, build without flashing or transmitting.
+
+```sh
+(cd firmware && cargo build --release --locked --features iron5g-air --bin newmodem)
+```
+
+For a board test, back up flash and use an authorized lab cell. The second
+command below makes the board transmit. Leave `NEWMODEM_SIM` unset when
+building for USB provisioning. As in the original firmware, embedding a SIM
+enables autonomous transmission after boot.
+
+```sh
+env -u NEWMODEM_SIM firmware/flash.sh "$PORT" iron5g-air
+cargo run --release --features zmq --bin newmodem -- board "$PORT" "$SIM_FILE" "$PING_ADDRESS"
+```
+
+Check the reported cell, registration, address, returned pings and remaining
+stack. The USB console provides the card and diagnostics. No host PHY or
+Iron5G core is required for this mode.
+
+### Replay without transmitting
+
+From `integration/iron5g`, run the following on macOS or Linux.
+
+```sh
+cargo run --locked --features nrwave/small-blocks --example air_check
+python3 qemu.py /path/to/Image --air
+```
+
+The example decodes the recorded OCUDU cell and SIB1 and loads the recorded
+RRCSetup. It passes variable-size transport blocks from the same UE session
+through newmodem's PUSCH encoder and receiver. A simulated peer processes
+SRB1 and NAS, establishes AS security and checks the IPv4 assignment.
+Downlink signaling enters at the decoded MAC block boundary. This check
+does not test live random access, RF timing or ping over a physical bearer.
+
+## Borrowed PHY over USB
 
 This is a second firmware image for the ESP32-S3. It follows the borrowed-radio
 flow in [firmware/phone.rs](../../firmware/src/phone.rs). The board runs
@@ -14,7 +68,7 @@ stays in the simulator. Only use the synthetic subscription supplied by the
 host. The card travels in plaintext and the simulation repeats its random
 access choices.
 
-## Test without a board
+### Test without a board
 
 Run these commands from `integration/iron5g` on macOS or Linux with stable Rust.
 
@@ -43,7 +97,7 @@ It stops the VM on the success line and fails on timeout or early exit.
 This tests the protocol and both endpoints. It does not emulate Xtensa,
 physical USB timing or radio hardware.
 
-## Run on an ESP32-S3
+## Run the USB-only image on an ESP32-S3
 
 Use the [firmware toolchain and board prerequisites](../../README.md#the-firmware).
 Build the optional image from the repository root with the ESP environment loaded.

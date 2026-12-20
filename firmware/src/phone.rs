@@ -2,7 +2,12 @@
 
 use core::fmt::{self, Write};
 
-use nrwave::phone::{self, Camped, Carrier, Memory, Phone};
+#[cfg(feature = "iron5g-air")]
+use iron5g_interop::air::AirNas as BoardNas;
+use nrwave::phone::{self, Camped, Carrier, Phone};
+#[cfg(not(feature = "iron5g-air"))]
+use nrwave::stack::nas::Nas as BoardNas;
+pub type Memory = phone::Memory<BoardNas>;
 use nrwave::phy::{SAMPLE_RATE_HZ, SLOT};
 use nrwave::radio::{Radio, Sample, SampleTime};
 use nrwave::remote::{self, Error, RemoteRadio};
@@ -255,7 +260,7 @@ fn on_air<F: FnMut()>(
 /// Finds the cell, registers and pings. True if any ping came back.
 #[inline(never)]
 fn once<F: FnMut()>(
-    phone: &mut Phone<'_, Own<'_, F>>,
+    phone: &mut Phone<'_, Own<'_, F>, BoardNas>,
     sim: Sim,
     there: [u8; 4],
 ) -> Result<bool, phone::Error<Trouble>> {
@@ -367,7 +372,7 @@ fn sweep(burst: &mut [Sample]) {
 }
 
 /// Stays on the cell for some time, and tells how well that goes.
-fn stay<F: FnMut()>(camped: &mut Camped<'_, Own<'_, F>>) {
+fn stay<F: FnMut()>(camped: &mut Camped<'_, Own<'_, F>, BoardNas>) {
     const SLOTS: u32 = 2_000;
     let _ = stream::load();
     let radio = camped.radio();

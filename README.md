@@ -66,10 +66,10 @@ cargo +esp build --release --target xtensa-esp32s3-none-elf \
 
 ## Optional Iron5G UE
 
-[Iron5G over USB](integration/iron5g/README.md) runs a separate UE image
-on the ESP32-S3 with a simulated PHY, gNodeB and core on the host. It can
-also run entirely on a Mac or in an ARM64 Linux VM. The default phone and
-its on-air path are unchanged.
+Build the normal firmware with `iron5g-air` to use Iron5G's UE network
+layer with the ESP32-S3 radio and newmodem PHY. The separate `iron5g`
+image uses a simulated PHY over USB. The default build keeps the original
+UE. See [board instructions and replay tests](integration/iron5g/README.md).
 
 ## The firmware
 

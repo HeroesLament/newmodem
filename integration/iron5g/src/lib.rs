@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 extern crate alloc;
+pub mod air;
 use alloc::vec;
 use core::net::IpAddr;
 use nrwave::{

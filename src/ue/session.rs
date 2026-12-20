@@ -16,7 +16,7 @@ use crate::phy::Pci;
 use crate::phy::{Waveform, EARLY};
 use crate::radio::Radio;
 use crate::stack::mac::{self, Builder, Part};
-use crate::stack::nas::{short, Nas, Sim, State};
+use crate::stack::nas::{short, Nas, Network, Sim, State};
 use crate::stack::packet::Packet;
 use crate::stack::pdcp::{Bearer, Keys};
 use crate::stack::rlc;
@@ -120,12 +120,12 @@ struct Pipe {
 }
 
 /// A connection (about 20 KB).
-pub struct Session {
+pub struct Session<N = Nas> {
     rnti: Rnti,
     /// Samples by which everything is sent early.
     advance: i64,
     settings: Settings,
-    nas: Nas,
+    nas: N,
     asked_for_session: bool,
     control: Pipe,
     data: Option<Pipe>,
@@ -239,15 +239,40 @@ impl Session {
         settings: &[u8],
         sim: Sim,
     ) -> Result<Self, Option<Tag>> {
+        Self::with_network(link, address, advance, transaction, settings, sim)
+    }
+
+    /// The first slot to go on with.
+    pub fn first_slot<R: Radio>(receiver: &Receiver, radio: &R) -> u64 {
+        // A recording starts a little before its slot.
+        receiver.pace.after(crate::radio::SampleTime(radio.now().0.saturating_sub(EARLY as u64 + 1)))
+    }
+}
+
+impl<N: Network> Session<N> {
+    /// Goes on after [`Outcome::Connected`](super::Outcome::Connected) with
+    /// what is in it.
+    ///
+    /// # Errors
+    /// Fails if the cell wants something this phone does not know, and says
+    /// what, or if the settings cannot be read.
+    pub fn with_network(
+        link: &Link<'_>,
+        address: u16,
+        advance: u16,
+        transaction: u8,
+        settings: &[u8],
+        sim: Sim,
+    ) -> Result<Self, Option<Tag>> {
         let pci = link.region.pci();
         let mut s = Settings::new(pci);
         s.start(settings).map_err(|_| None)?;
         if s.unsupported.is_some() {
             return Err(s.unsupported);
         }
-        let nas = Nas::new(sim);
+        let (nas, registration) = N::begin(sim).ok_or(None)?;
         let mut control = Pipe { link: rlc::Link::new(12), bearer: Bearer::new(1, None, Keys::default()) };
-        let first = rrc::setup_complete(transaction, &nas.register());
+        let first = rrc::setup_complete(transaction, &registration);
         control.link.send(&control.bearer.wrap(&first));
         Ok(Self {
             rnti: Rnti(address),
@@ -368,12 +393,6 @@ impl Session {
         pipe.link.send(&pipe.bearer.wrap(&p))
     }
 
-    /// The first slot to go on with.
-    pub fn first_slot<R: Radio>(receiver: &Receiver, radio: &R) -> u64 {
-        // A recording starts a little before its slot.
-        receiver.pace.after(crate::radio::SampleTime(radio.now().0.saturating_sub(EARLY as u64 + 1)))
-    }
-
     /// Lets slot `n` pass. Slots have to come one after the other. Tells
     /// `happened` what it brings.
     ///
@@ -489,7 +508,10 @@ impl Session {
         if calls.iter().any(Option::is_some) || self.permitted {
             tally::trace(b'T', 0, times[5]);
         }
-        blocks.iter().flatten().for_each(|block| self.read(block.bytes(), happened));
+        let before = self.nas.state();
+        self.nas.tick(n);
+        self.flush_network(before, happened);
+        blocks.iter().flatten().for_each(|block| self.downlink_block(block.bytes(), happened));
         times[6] = radio.now().0;
         if calls.iter().any(Option::is_some) || self.permitted {
             tally::trace(b'R', 0, times[6]);
@@ -714,8 +736,9 @@ impl Session {
         new
     }
 
-    /// Hands the parts of a block to whom they are for.
-    fn read(&mut self, block: &[u8], happened: &mut dyn FnMut(Event)) {
+    /// Deliver a decoded, non-duplicate DL-SCH block from a separate PHY.
+    /// The normal slot loop already does this.
+    pub fn downlink_block(&mut self, block: &[u8], happened: &mut dyn FnMut(Event)) {
         for part in mac::parts(block) {
             let (channel, bytes) = match part {
                 Part::Other(channel, bytes) => (channel, bytes),
@@ -798,6 +821,13 @@ impl Session {
     fn network(&mut self, message: &[u8], happened: &mut dyn FnMut(Event)) {
         let before = self.nas.state();
         if let Some(answer) = self.nas.receive(message) {
+            self.tell(&rrc::information(&answer));
+        }
+        self.flush_network(before, happened);
+    }
+
+    fn flush_network(&mut self, before: State, happened: &mut dyn FnMut(Event)) {
+        while let Some(answer) = self.nas.pending() {
             self.tell(&rrc::information(&answer));
         }
         let state = self.nas.state();
@@ -936,6 +966,16 @@ impl Session {
     fn waiting(&self, n: u64) -> usize {
         let data = self.data.as_ref().map_or(0, |d| d.link.waiting(n));
         self.control.link.waiting(n) + data
+    }
+
+    /// Build a UL-SCH block for a separate PHY with the same HARQ cache as the
+    /// slot loop. Returns None for a grant outside this build's block limits.
+    pub fn uplink_block(&mut self, permission: &Permission, bytes: usize, slot: u64) -> Option<&[u8]> {
+        if !(3..=BYTES_MAX).contains(&bytes) || permission.process >= 16 {
+            return None;
+        }
+        let i = self.fill(permission, bytes, slot);
+        Some(&self.sent[i].block[..bytes])
     }
 
     /// Makes the block that the cell gave permission for, or finds it if it was

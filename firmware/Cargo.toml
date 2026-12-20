@@ -30,6 +30,7 @@ lto = true
 codegen-units = 1
 
 [features]
+iron5g-air = ["iron5g"]
 iron5g = ["dep:iron5g-interop", "dep:esp-alloc"]
 
 [dependencies.iron5g-interop]

@@ -6,7 +6,7 @@ other projects, and keep their own terms.
 
 ## Iron5G (MIT)
 
-The optional USB integration links the `sw-nr` and `sw-ntn-geo` crates from
+The optional on-air and USB integrations link the `sw-nr` and `sw-ntn-geo` crates from
 [Iron5G](https://github.com/miolini/iron5g/tree/189993c7741809320684bfa440250d1ea71d62f8).
 Copyright (c) 2026 Artem Andreenko. See [the MIT license](LICENSES/Iron5G-MIT.txt).
 

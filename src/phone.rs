@@ -39,7 +39,7 @@ use crate::phy::search::{Cell, Search};
 use crate::phy::SLOT;
 use crate::radio::{Radio, Sample, SampleTime};
 use crate::stack::access::Access;
-use crate::stack::nas::{Sim, State};
+use crate::stack::nas::{Nas, Network, Sim, State};
 use crate::stack::schema::Tag;
 use crate::stack::sib1::Sib1;
 use crate::ue::session::{Event, Session};
@@ -54,18 +54,25 @@ pub struct Carrier {
     pub ssb_offset: i16,
 }
 
-/// All memory a phone needs (about 180 KB). Nothing else is allocated.
-pub struct Memory {
+/// Radio and session storage (about 180 KB). The default NAS needs no heap.
+pub struct Memory<N = Nas> {
     receiver: Receiver,
     search: Search,
     /// What the search has been prepared for.
     prepared: Option<i16>,
-    session: Option<Session>,
+    session: Option<Session<N>>,
 }
 
 impl Memory {
     /// Memory with nothing in it.
     pub const fn new() -> Self {
+        Self::with_network()
+    }
+}
+
+impl<N: Network> Memory<N> {
+    /// Allocate the same radio buffers for a caller-selected NAS implementation.
+    pub const fn with_network() -> Self {
         Self { receiver: Receiver::new(), search: Search::empty(), prepared: None, session: None }
     }
 }
@@ -134,15 +141,15 @@ impl<E: fmt::Display> fmt::Display for Error<E> {
 impl<E: fmt::Debug + fmt::Display> core::error::Error for Error<E> {}
 
 /// A phone that is not in a cell.
-pub struct Phone<'m, R> {
+pub struct Phone<'m, R, N = Nas> {
     radio: R,
-    memory: &'m mut Memory,
+    memory: &'m mut Memory<N>,
     carrier: Carrier,
 }
 
-impl<'m, R: Radio> Phone<'m, R> {
+impl<'m, R: Radio, N: Network> Phone<'m, R, N> {
     /// A phone with this `radio`, which is tuned to the centre of `carrier`.
-    pub fn new(radio: R, memory: &'m mut Memory, carrier: Carrier) -> Self {
+    pub fn new(radio: R, memory: &'m mut Memory<N>, carrier: Carrier) -> Self {
         Self { radio, memory, carrier }
     }
 
@@ -162,7 +169,7 @@ impl<'m, R: Radio> Phone<'m, R> {
     /// # Errors
     /// Says how far it came. It can be tried again.
     #[inline(never)]
-    pub fn camp(&mut self) -> Result<Camped<'_, R>, Error<R::Error>> {
+    pub fn camp(&mut self) -> Result<Camped<'_, R, N>, Error<R::Error>> {
         let Carrier { centre_hz, ssb_offset } = self.carrier;
         let Memory { receiver, search, prepared, session } = &mut *self.memory;
         if *prepared != Some(ssb_offset) {
@@ -239,12 +246,12 @@ fn follow<R: Radio>(
 }
 
 /// A phone that listens to a cell.
-pub struct Camped<'p, R> {
+pub struct Camped<'p, R, N = Nas> {
     radio: &'p mut R,
     receiver: &'p mut Receiver,
     search: &'p mut Search,
     carrier: Carrier,
-    session: &'p mut Option<Session>,
+    session: &'p mut Option<Session<N>>,
     cell: Cell,
     region: Region,
     sib1: Sib1,
@@ -252,7 +259,7 @@ pub struct Camped<'p, R> {
     next: Option<u64>,
 }
 
-impl<'p, R: Radio> Camped<'p, R> {
+impl<'p, R: Radio, N: Network> Camped<'p, R, N> {
     /// The cell as it was found, with its frequency settled.
     pub fn cell(&self) -> &Cell {
         &self.cell
@@ -295,7 +302,7 @@ impl<'p, R: Radio> Camped<'p, R> {
     /// # Errors
     /// Says how far it came.
     #[inline(never)]
-    pub fn connect(self, sim: Sim, identity: u64) -> Result<Connected<'p, R>, Error<R::Error>> {
+    pub fn connect(self, sim: Sim, identity: u64) -> Result<Connected<'p, R, N>, Error<R::Error>> {
         let Self { radio, receiver, search, carrier, session, cell, region, sib1, .. } = self;
         let access = sib1.access.ok_or(Error::Unsupported(Unsupported::Access))?;
         let outcome = receiver.connect(radio, &region, &access, identity)?;
@@ -306,7 +313,7 @@ impl<'p, R: Radio> Camped<'p, R> {
             Outcome::Rejected => return Err(Error::Rejected),
         };
         let link = Link { region: &region, access: &access };
-        let new = Session::new(&link, address, advance, transaction, settings.bytes(), sim)
+        let new = Session::<N>::with_network(&link, address, advance, transaction, settings.bytes(), sim)
             .map_err(|what| Error::Unsupported(what.map_or(Unsupported::Settings, Unsupported::Setting)))?;
         let next = Session::first_slot(receiver, radio);
         Ok(Connected { radio, receiver, search, carrier, session: session.insert(new), cell, region, access, next })
@@ -314,19 +321,19 @@ impl<'p, R: Radio> Camped<'p, R> {
 }
 
 /// A phone with a connection.
-pub struct Connected<'p, R> {
+pub struct Connected<'p, R, N = Nas> {
     radio: &'p mut R,
     receiver: &'p mut Receiver,
     search: &'p mut Search,
     carrier: Carrier,
-    session: &'p mut Session,
+    session: &'p mut Session<N>,
     cell: Cell,
     region: Region,
     access: Access,
     next: u64,
 }
 
-impl<R: Radio> Connected<'_, R> {
+impl<R: Radio, N: Network> Connected<'_, R, N> {
     /// The cell as it was found.
     pub fn cell(&self) -> &Cell {
         &self.cell

@@ -44,9 +44,9 @@ use esp_hal::psram::{Psram, PsramConfig, PsramMode, SpiRamFreq};
 use esp_hal::rtc_cntl::{Rtc, Rwdt, RwdtStage};
 use esp_hal::system::{CpuControl, Stack};
 use esp_hal::time::Duration;
-use nrwave::phone::Memory;
 use nrwave::radio::Sample;
 use nrwave::remote::Line;
+use phone::Memory;
 use radio::{clock, Receiver, Stuck};
 use stream::{Work, KEPT};
 use usb::{Silence, Usb};
@@ -94,7 +94,21 @@ fn main() -> ! {
     let first = (OUTSIDE * size_of::<Sample>()).div_ceil(0x1_0000);
     // SAFETY: nobody else has that memory, and the other processor has not been
     // started.
-    unsafe { shadow::leave_flash(outside, first, size / 0x1_0000) };
+    let _copied = unsafe { shadow::leave_flash(outside, first, size / 0x1_0000) };
+    #[cfg(feature = "iron5g-air")]
+    {
+        // Reserve only whole PSRAM pages after both the sample ring and the code shadow.
+        let offset = (first + _copied) * 0x1_0000;
+        assert!(offset < size);
+        // SAFETY: PSRAM is mapped, this tail is unused, and the second core is still stopped.
+        unsafe {
+            esp_alloc::HEAP.add_region(esp_alloc::HeapRegion::new(
+                outside.add(offset),
+                size - offset,
+                esp_alloc::MemoryCapability::External.into(),
+            ));
+        }
+    }
 
     // SAFETY: nobody else has this memory: the linker does not know of it, and
     // the boot loader is done.
@@ -153,7 +167,7 @@ const ALONE: u64 = 3 * 16_000_000;
 /// Waits for orders, on the processor of the phone.
 fn obey(mut watchdog: Rwdt) {
     vectors_on();
-    static mut MEMORY: Memory = Memory::new();
+    static mut MEMORY: Memory = Memory::with_network();
     // SAFETY: only named here, and this runs once.
     let memory = unsafe { &mut *addr_of_mut!(MEMORY) };
     let ring = RING.load(Ordering::Acquire);

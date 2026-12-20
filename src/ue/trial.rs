@@ -3,7 +3,7 @@
 use super::session::Event;
 use crate::phone::{Connected, Error};
 use crate::radio::Radio;
-use crate::stack::nas::State;
+use crate::stack::nas::{Network, State};
 use crate::stack::net;
 use crate::ue::tally::{self, Count};
 
@@ -30,8 +30,8 @@ pub enum News {
 ///
 /// # Errors
 /// Passes on those of [`Connected::slot`].
-pub fn stay<R: Radio>(
-    phone: &mut Connected<'_, R>,
+pub fn stay<R: Radio, N: Network>(
+    phone: &mut Connected<'_, R, N>,
     there: [u8; 4],
     slots: u64,
     pause: u64,
@@ -86,8 +86,8 @@ pub fn stay<R: Radio>(
 ///
 /// # Errors
 /// Passes on those of [`Connected::slot`].
-pub fn run<R: Radio>(
-    phone: &mut Connected<'_, R>,
+pub fn run<R: Radio, N: Network>(
+    phone: &mut Connected<'_, R, N>,
     there: [u8; 4],
     slots: u64,
     news: &mut dyn FnMut(u64, News),

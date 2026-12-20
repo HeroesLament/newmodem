@@ -11,7 +11,10 @@ main() {
 
   # shellcheck disable=SC1090
   source ~/export-esp.sh
-  if [[ $program == iron5g ]]; then
+  if [[ $program == iron5g-air ]]; then
+    cargo build --release --locked --features iron5g-air --bin newmodem
+    program=newmodem
+  elif [[ $program == iron5g ]]; then
     cargo build --release --locked --features iron5g --bin iron5g
   else
     cargo build --release
