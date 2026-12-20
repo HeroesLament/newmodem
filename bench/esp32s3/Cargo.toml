@@ -1,0 +1,28 @@
+[package]
+name = "newmodem-bench"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+nrwave = { path = "../..", features = ["esp32s3"] }
+
+[features]
+# What to run; not all fits in memory at once.
+#
+# Times it, and checks the vector code.
+test = []
+# Finds the cell in a recording.
+search = []
+# Measures which instructions make the processor wait for which.
+pairs = []
+
+[profile.release]
+# For size, or it does not fit. The loops that matter are in assembly.
+opt-level = "s"
+lto = true
+codegen-units = 1
+panic = "abort"

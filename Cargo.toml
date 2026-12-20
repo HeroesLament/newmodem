@@ -1,0 +1,38 @@
+[package]
+name = "nrwave"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.85"
+authors = ["HeroesLament"]
+description = "5G NR for a small phone (UE): no_std waveforms, protocol stack and a phone on top, for microcontrollers and PCs."
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/HeroesLament/nrwave-rs"
+categories = ["embedded", "no-std", "science"]
+keywords = ["5g", "nr", "modem", "radio", "dsp"]
+
+[workspace]
+exclude = ["bench", "firmware"]
+
+[lib]
+name = "nrwave"
+
+[features]
+default = []
+std = []
+# Vector instructions of the ESP32-S3. Needs its nightly toolchain.
+esp32s3 = []
+# Simulated radio over ZeroMQ's wire protocol, and the command line tool.
+zmq = ["std"]
+
+[[bin]]
+name = "newmodem"
+required-features = ["zmq"]
+
+[[bin]]
+name = "air"
+required-features = ["std"]
+
+[profile.release]
+opt-level = 3
+lto = true

@@ -1,0 +1,30 @@
+[package]
+name = "newmodem"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.97"
+resolver = "3"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[workspace]
+
+[dependencies]
+nrwave = { path = "..", features = ["esp32s3"] }
+esp-hal = { version = "1", features = ["esp32s3", "unstable"] }
+# Brings the radio up, with Espressif's own library.
+esp-phy = { version = ">=0.1, <1", features = ["esp32s3"] }
+esp-bootloader-esp-idf = { version = ">=0.4, <1", features = ["esp32s3"] }
+
+[[bin]]
+name = "newmodem"
+path = "src/main.rs"
+
+# Finds out what the sample engine can do.
+[[bin]]
+name = "banks"
+
+[profile.release]
+opt-level = 2
+lto = true
+codegen-units = 1
