@@ -42,6 +42,17 @@ impl Bearer {
         self.keys = keys;
     }
 
+    /// Changes the keys and starts the numbers again, as control messages do
+    /// in a new cell.
+    pub fn again(&mut self, keys: Keys) {
+        (self.up, self.down, self.keys) = (0, 0, keys);
+    }
+
+    /// True if messages are encrypted.
+    pub fn is_encrypted(&self) -> bool {
+        self.keys.cipher.is_some()
+    }
+
     /// True if the last `packet` that was unwrapped was signed with `key`. The
     /// message that brings keys in is checked like this.
     pub fn was_signed(&self, packet: &[u8], key: &Aes) -> bool {

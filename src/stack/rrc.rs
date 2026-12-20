@@ -71,10 +71,25 @@ pub struct Data {
     pub class: (bool, bool),
 }
 
+/// An order to go to another cell (handover).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Move {
+    /// Identity of the cell to go to.
+    pub pci: u16,
+    /// Address of the phone there (C-RNTI).
+    pub address: u16,
+    /// Channel number of its synchronisation block, which goes into the keys.
+    pub block: u32,
+    /// Which link of the chain of keys the new ones hang on, if they change.
+    pub hop: Option<u8>,
+}
+
 /// What a cell has told one phone.
 #[derive(Clone, Debug)]
 pub struct Settings {
     id: u16,
+    /// An order to move that came with the settings, until it is taken.
+    moved: Option<Move>,
     /// When to ask for permission to send.
     pub request: Option<Request>,
     places: [Option<Place>; PLACES],
@@ -94,6 +109,7 @@ impl Settings {
     pub fn new(pci: Pci) -> Self {
         Self {
             id: pci.get(),
+            moved: None,
             request: None,
             places: [None; PLACES],
             answers: [0; PLACES],
@@ -145,6 +161,26 @@ impl Settings {
                 }
             };
             match tag {
+                // The settings that follow are for the cell to go to.
+                Tag::Sync => self.moved = Some(Move { pci: self.id, address: 0, block: 0, hop: None }),
+                Tag::SyncCell => {
+                    (self.id, place.id) = (v as u16, v as u16);
+                    if let Some(m) = &mut self.moved {
+                        m.pci = v as u16;
+                    }
+                }
+                Tag::SyncAddress => {
+                    if let Some(m) = &mut self.moved {
+                        m.address = v as u16;
+                    }
+                }
+                Tag::SyncBlock => {
+                    if let Some(m) = &mut self.moved {
+                        m.block = v as u32;
+                    }
+                }
+                // A preamble of its own: the cell is called like any other.
+                Tag::SyncPreamble => check(false),
                 Tag::RequestPeriod => period = (PERIODS[(v >> 32) as usize % 15], v as u16),
                 Tag::RequestResource => {
                     check(period.0 > 0);
@@ -216,8 +252,9 @@ pub enum Command {
     },
     /// Tell what the phone can do.
     Enquiry(u8),
-    /// The settings have changed. May hold a message from the network.
-    Reconfigured(u8, Option<Packet>),
+    /// The settings have changed. May hold a message from the network, and an
+    /// order to go to another cell, which the settings are for then.
+    Reconfigured(u8, Option<Packet>, Option<Move>),
     /// A message from the network.
     Information(Packet),
     /// The connection is over.
@@ -237,6 +274,7 @@ impl Command {
         let mut inner = None;
         let mut group = None;
         let mut data = None;
+        let mut hop = None;
         schema::read(&mut Reader::new(message), schema::MESSAGE, &mut |tag, value| {
             let v = value.number();
             match (tag, value) {
@@ -244,6 +282,10 @@ impl Command {
                 (Tag::Transaction, _) => transaction = v as u8,
                 (Tag::Ciphering, _) => cipher = v as u8,
                 (Tag::Integrity, _) => integrity = v as u8,
+                (Tag::KeyHop, _) => hop = Some(v as u8),
+                // Keys from a new start with the network.
+                (Tag::KeyChange, _) if v == 1 => _ = settings.unsupported.get_or_insert(tag),
+                (Tag::FullAgain, _) => _ = settings.unsupported.get_or_insert(tag),
                 (Tag::Nas, Value::Bytes(mut r, length)) => {
                     let mut p = Packet::new();
                     (0..length).for_each(|_| p.add(&[r.number(8).unwrap_or(0) as u8]));
@@ -275,7 +317,10 @@ impl Command {
         Ok(match kind {
             Some(Tag::Security) => Self::Secure { transaction, cipher, integrity },
             Some(Tag::Enquiry) => Self::Enquiry(transaction),
-            Some(Tag::Reconfiguration) => Self::Reconfigured(transaction, inner),
+            Some(Tag::Reconfiguration) => {
+                let moved = settings.moved.take().map(|m| Move { hop, ..m });
+                Self::Reconfigured(transaction, inner, moved)
+            }
             Some(Tag::Information) => inner.map_or(Self::Other, Self::Information),
             Some(Tag::Release) => Self::Release,
             _ => Self::Other,
@@ -361,5 +406,17 @@ mod tests {
         assert_eq!((s.request_at(27), s.request_at(28)), (place(2), None));
         assert_eq!((s.answer_at(0), s.answer_at(1), s.answer_at(2)), (place(0), place(2), None));
         assert_eq!((s.weight, s.data), (11, None));
+    }
+
+    #[test]
+    fn an_order_to_move_is_read() {
+        // What OCUDU's gNB 412 had gNB 411 tell a phone, 2026-12-19.
+        let message = bytes(include_str!("../../tests/data/handover.hex").trim());
+        let mut s = Settings::new(Pci::new(1).unwrap());
+        let Ok(Command::Reconfigured(0, None, Some(to))) = Command::parse(&message, &mut s) else { panic!("not read") };
+        assert_eq!(to, Move { pci: 2, address: 0x4602, block: 497_770, hop: Some(2) });
+        assert_eq!(s.unsupported, None);
+        // Answers are scrambled for the new cell.
+        assert_eq!(s.answer_at(0).map(|p| p.id), Some(2));
     }
 }

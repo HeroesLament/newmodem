@@ -126,6 +126,13 @@ impl Nas {
         Some(derive(master, 0x6e, [&0u32.to_be_bytes(), &[1]]))
     }
 
+    /// The next link in the chain of keys that cells get one at a time, after
+    /// `last`: the key for the cell, at first.
+    pub fn hop(&self, last: &Hash) -> Option<Hash> {
+        let (master, _) = self.master.as_ref()?;
+        Some(derive(master, 0x6f, [last]))
+    }
+
     /// Reads a message from the network. Returns what to answer.
     pub fn receive(&mut self, message: &[u8]) -> Option<Packet> {
         match *message {

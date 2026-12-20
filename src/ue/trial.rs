@@ -21,6 +21,57 @@ pub enum News {
     Back(u16, u64),
 }
 
+/// Waits for an address and pings `there` every `pause` slots for as long as
+/// the connection lasts, or `slots`. Tells `news` as [`run`] does, and returns
+/// how many pings were sent, and how many came back.
+///
+/// # Errors
+/// Passes on those of [`Connected::slot`].
+pub fn stay<R: Radio>(
+    phone: &mut Connected<'_, R>,
+    there: [u8; 4],
+    slots: u64,
+    pause: u64,
+    news: &mut dyn FnMut(u64, News),
+) -> Result<(u16, u16), Error<R::Error>> {
+    /// Pings whose time of leaving is kept.
+    const KEPT: usize = 16;
+    let mut here = None;
+    let (mut next, mut number, mut back) = (0, 0u16, 0);
+    let mut sent = [0; KEPT];
+    for time in 0..slots {
+        let mut over = false;
+        phone.slot(&mut |event| {
+            match &event {
+                Event::Network(State::Online(address)) => {
+                    here = Some(*address);
+                    next = time + pause;
+                }
+                Event::Network(State::Refused(_)) | Event::Released => over = true,
+                Event::Packet(p) => {
+                    if let Some(i) = net::pong(p) {
+                        back += 1;
+                        return news(time, News::Back(i, time - sent[i as usize % KEPT]));
+                    }
+                }
+                _ => {}
+            }
+            news(time, News::Event(event));
+        })?;
+        if over {
+            break;
+        }
+        if let Some(here) = here.filter(|_| time >= next) {
+            if phone.send(&net::ping(here, there, number)) {
+                sent[number as usize % KEPT] = time;
+                number += 1;
+            }
+            next = time + pause;
+        }
+    }
+    Ok((number, back))
+}
+
 /// Waits for an address and pings `there`. Stops when all pings are back, the
 /// network ends it, or `slots` have passed. Tells `news` with the slots since
 /// the start, and returns how many pings came back.

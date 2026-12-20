@@ -176,9 +176,12 @@ impl<'m, R: Radio> Phone<'m, R> {
         let region = Region::new(&cell, ssb_offset).ok_or(Error::Unsupported(Unsupported::Region))?;
         let message = receiver.sib1(&mut self.radio, at, &cell, &region, centre_hz)?.ok_or(Error::NoSib1)?;
         let sib1 = Sib1::parse(message.bytes()).map_err(|_| Error::NoSib1)?;
-        Ok(Camped { radio: &mut self.radio, receiver, session, cell, region, sib1, next: None })
+        Ok(Camped { radio: &mut self.radio, receiver, search, carrier: self.carrier, session, cell, region, sib1, next: None })
     }
 }
+
+/// Times the cell to move to is looked for.
+const MOVE_TRIES: usize = 8;
 
 /// Offsets at which a cell is looked for, if the radio can be tuned: crystals
 /// are off by up to 10 parts in a million, and the search takes 5 kHz.
@@ -225,6 +228,8 @@ fn follow<R: Radio>(
 pub struct Camped<'p, R> {
     radio: &'p mut R,
     receiver: &'p mut Receiver,
+    search: &'p mut Search,
+    carrier: Carrier,
     session: &'p mut Option<Session>,
     cell: Cell,
     region: Region,
@@ -277,12 +282,12 @@ impl<'p, R: Radio> Camped<'p, R> {
     /// Says how far it came.
     #[inline(never)]
     pub fn connect(self, sim: Sim, identity: u64) -> Result<Connected<'p, R>, Error<R::Error>> {
-        let Self { radio, receiver, session, cell, region, sib1, .. } = self;
+        let Self { radio, receiver, search, carrier, session, cell, region, sib1, .. } = self;
         let access = sib1.access.ok_or(Error::Unsupported(Unsupported::Access))?;
         let outcome = receiver.connect(radio, &region, &access, identity)?;
         let (address, advance, transaction, settings) = match outcome {
             Outcome::Connected { address, advance, transaction, settings } => (address, advance, transaction, settings),
-            Outcome::NoAnswer => return Err(Error::NoAnswer),
+            Outcome::NoAnswer | Outcome::Arrived { .. } => return Err(Error::NoAnswer),
             Outcome::NotHeard { .. } => return Err(Error::NotHeard),
             Outcome::Rejected => return Err(Error::Rejected),
         };
@@ -291,7 +296,7 @@ impl<'p, R: Radio> Camped<'p, R> {
             Error::Unsupported(what.map_or(Unsupported::Settings, Unsupported::Setting))
         })?;
         let next = Session::first_slot(receiver, radio);
-        Ok(Connected { radio, receiver, session: session.insert(new), cell, region, access, next })
+        Ok(Connected { radio, receiver, search, carrier, session: session.insert(new), cell, region, access, next })
     }
 }
 
@@ -299,6 +304,8 @@ impl<'p, R: Radio> Camped<'p, R> {
 pub struct Connected<'p, R> {
     radio: &'p mut R,
     receiver: &'p mut Receiver,
+    search: &'p mut Search,
+    carrier: Carrier,
     session: &'p mut Session,
     cell: Cell,
     region: Region,
@@ -323,6 +330,9 @@ impl<R: Radio> Connected<'_, R> {
         let link = Link { region: &self.region, access: &self.access };
         self.session.slot(self.radio, self.receiver, &link, self.next, happened)?;
         self.next += 1;
+        if let Some(to) = self.session.moving() {
+            self.move_to(to.pci, to.address, happened)?;
+        }
         match self.session.unsupported() {
             Some(tag) => Err(Error::Unsupported(Unsupported::Setting(tag))),
             None => Ok(()),
@@ -335,6 +345,48 @@ impl<R: Radio> Connected<'_, R> {
         self.session.spent
     }
 
+    /// Goes to the cell `pci` on the same channel, where the phone is known as
+    /// `address`. The session has everything ready for it.
+    ///
+    /// # Errors
+    /// Passes on errors of the radio, and says so if the cell is not there or
+    /// does not answer. The connection is lost then.
+    fn move_to(&mut self, pci: u16, address: u16, happened: &mut dyn FnMut(Event)) -> Result<(), Error<R::Error>> {
+        // The cell may be weaker than the one the phone comes from for a
+        // while, which the search then finds instead.
+        let mut found = None;
+        let mut offset_hz = 0;
+        for _ in 0..MOVE_TRIES {
+            let Some((at, cell)) = self.receiver.find(self.radio, self.search, 1)?.filter(|(_, cell)| cell.pci.get() == pci)
+            else {
+                continue;
+            };
+            // Its crystal is another one: the radio goes where the cell is, as
+            // for a cell that is found from nothing, and looks again there.
+            let miss = cell.frequency_offset_hz;
+            if miss.abs() > FAR_HZ && self.radio.tune(self.radio.offset_hz() + miss)? {
+                offset_hz += miss;
+                continue;
+            }
+            offset_hz += miss;
+            found = Some((at, cell));
+            break;
+        }
+        let (at, cell) = found.ok_or(Error::NoCell)?;
+        let region = Region::new(&cell, self.carrier.ssb_offset).ok_or(Error::Unsupported(Unsupported::Region))?;
+        self.receiver.follow(at, &cell);
+        // The cell is taken to be set up like the one before, except for who
+        // it is: it does say how in its order, which is not read yet.
+        let random = at.0 ^ (address as u64) << 20;
+        let advance = self.receiver.arrive(self.radio, &region, &self.access, random, address)?.ok_or(Error::NoAnswer)?;
+        (self.cell, self.region) = (cell, region);
+        let link = Link { region: &self.region, access: &self.access };
+        self.session.arrived(&link, advance);
+        self.next = Session::first_slot(self.receiver, self.radio);
+        happened(Event::Moved { offset_hz, advance });
+        Ok(())
+    }
+
     /// Sends a packet to the internet. False if there is no address yet, or
     /// too much is waiting already.
     pub fn send(&mut self, packet: &[u8]) -> bool {
@@ -344,6 +396,11 @@ impl<R: Radio> Connected<'_, R> {
     /// How far the phone is with the network.
     pub fn state(&self) -> State {
         self.session.state()
+    }
+
+    /// The address that the cell knows the phone by (C-RNTI).
+    pub fn cell_address(&self) -> u16 {
+        self.session.address()
     }
 
     /// The address the network gave the phone, once it has.

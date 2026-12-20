@@ -181,7 +181,8 @@ fn obey(mut watchdog: Rwdt) {
                 // Whoever comes next has to tune again.
                 tuned = None;
             }
-            (b'N', Some(receiver)) => {
+            (b'N' | b'M', Some(receiver)) => {
+                phone::LONG.store(order == b'M', core::sync::atomic::Ordering::Relaxed);
                 // SAFETY: the ring is that of `recorder`.
                 unsafe { phone::register(receiver, ring, memory, || watchdog.feed()) };
                 tuned = None;

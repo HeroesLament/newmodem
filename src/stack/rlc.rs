@@ -70,6 +70,18 @@ impl Link {
         }
     }
 
+    /// Starts again, as in a new cell. With `keep`, messages that the other
+    /// end has not said it has are sent once more, from their beginning.
+    pub fn again(&mut self, keep: bool) {
+        let mut new = Self::new(self.width);
+        if keep {
+            for n in self.out.first..self.out.next {
+                new.send(&self.out.messages[n as usize % WINDOW]);
+            }
+        }
+        *self = new;
+    }
+
     /// Takes a message to be sent. False if too many are waiting.
     pub fn send(&mut self, message: &[u8]) -> bool {
         let out = &mut self.out;

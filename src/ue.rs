@@ -316,7 +316,7 @@ impl Receiver {
         for attempt in 0..access.attempts {
             let random = identity.rotate_right(7 * attempt as u32) ^ attempt as u64;
             let preamble = (random % access.preambles as u64) as u8;
-            outcome = self.attempt(radio, &link, preamble, setup_request(identity))?;
+            outcome = self.attempt(radio, &link, preamble, Caller::New(setup_request(identity)))?;
             if matches!(outcome, Outcome::Connected { .. } | Outcome::Rejected) {
                 break;
             }
@@ -324,12 +324,50 @@ impl Receiver {
         Ok(outcome)
     }
 
+    /// Calls a cell that the phone was sent to by another, where it is known
+    /// as `address`. `random` chooses the preambles. Returns how much earlier
+    /// to send there, in steps of 4 samples, once the cell has called the
+    /// phone by its address; `None` if it never did. The cell's time and
+    /// frequency have to be followed already, see [`follow`](Self::follow).
+    ///
+    /// # Errors
+    /// Passes on errors of the radio.
+    pub fn arrive<R: Radio>(
+        &mut self,
+        radio: &mut R,
+        region: &Region,
+        access: &Access,
+        random: u64,
+        address: u16,
+    ) -> Result<Option<u16>, R::Error> {
+        let link = Link { region, access };
+        for attempt in 0..access.attempts {
+            let random = random.rotate_right(7 * attempt as u32) ^ attempt as u64;
+            let preamble = (random % access.preambles as u64) as u8;
+            if let Outcome::Arrived { advance } = self.attempt(radio, &link, preamble, Caller::Known(Rnti(address)))? {
+                return Ok(Some(advance));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Follows the time and frequency of a `cell` that was found in a
+    /// recording started at `at`, on the channel that was followed before.
+    pub fn follow(&mut self, at: SampleTime, cell: &Cell) {
+        let centre_hz = self.pace.tuning().centre_hz;
+        let start = at.0 as i64 + cell.frame_start as i64;
+        self.pace = Pace::new(centre_hz, cell.broadcast.frame, start, cell.frequency_offset_hz);
+        // Nothing that was kept is of this cell.
+        self.kept.iter_mut().for_each(|k| k.0 = Transfer::None);
+        self.loaded = false;
+    }
+
     fn attempt<R: Radio>(
         &mut self,
         radio: &mut R,
         link: &Link<'_>,
         preamble: u8,
-        request: [u8; 6],
+        who: Caller,
     ) -> Result<Outcome, R::Error> {
         let Link { access, region, .. } = *link;
         // The preamble takes a while to make, so it comes before its time is
@@ -371,8 +409,23 @@ impl Receiver {
         // This one gets two slots more to prepare (TS 38.214, table
         // 6.1.2.1.1-5).
         let n = answered + delay as u64 + 2;
-        let wrapped = mac::request(request);
-        let message = &wrapped[..wrapped.len().min(grant.bytes())];
+        let mut wrapped = [0; 16];
+        let length = match who {
+            Caller::New(request) => {
+                wrapped[..8].copy_from_slice(&mac::request(request));
+                8
+            }
+            // Who it is, and that it has something to say.
+            Caller::Known(own) => {
+                let length = grant.bytes().min(wrapped.len());
+                let mut block = mac::Builder::new(&mut wrapped[..length]);
+                block.address(own.0);
+                block.waiting(0, 16);
+                block.finish();
+                length
+            }
+        };
+        let message = &wrapped[..length.min(grant.bytes())];
         let number = (n % 10) as usize;
         let sender = Sender { rnti: address, pci: region.pci(), dmrs_position: region.dmrs_position };
         let symbols = start(span.start)..if span.start + span.symbols == 14 { SLOT } else { start(span.start + span.symbols) };
@@ -388,6 +441,18 @@ impl Receiver {
         if !written {
             return Ok(unheard);
         }
+        let request = match who {
+            Caller::New(request) => request,
+            Caller::Known(own) => {
+                // The cell has heard who it is when it calls it by its address.
+                for n in n + 1..=n + access.contention as u64 {
+                    if self.listen(radio, link, n, own)?.is_some() {
+                        return Ok(Outcome::Arrived { advance: answer.advance });
+                    }
+                }
+                return Ok(unheard);
+            }
+        };
 
         // Whom the cell heard, and its settings. They may come together or
         // one after the other.
@@ -465,6 +530,11 @@ const LEAD: u64 = 4;
 pub enum Outcome {
     /// The cell did not answer the preamble.
     NoAnswer,
+    /// A cell that the phone was sent to has heard who it is.
+    Arrived {
+        /// How much earlier to send, in steps of 4 samples.
+        advance: u16,
+    },
     /// The cell answered the preamble, and not the request.
     NotHeard {
         /// Address the cell gave the phone.
@@ -485,6 +555,15 @@ pub enum Outcome {
         /// The message with the settings.
         settings: Message,
     },
+}
+
+/// Who calls a cell.
+#[derive(Clone, Copy)]
+enum Caller {
+    /// A phone without a connection, with its request for one.
+    New([u8; 6]),
+    /// A phone that the cell expects, by its address there.
+    Known(Rnti),
 }
 
 /// What stays the same during a connection.

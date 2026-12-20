@@ -59,6 +59,8 @@ const CONTENTION: u8 = 62;
 /// Timing advance command.
 const ADVANCE: u8 = 61;
 const PADDING: u8 = 63;
+/// The address of a phone that has one (C-RNTI), uplink.
+const OWN_ADDRESS: u8 = 58;
 
 /// Wraps the first message of a phone. The rest of the block has to be
 /// padding.
@@ -84,6 +86,13 @@ impl<'a> Builder<'a> {
         let left = self.block.len() - self.used;
         // One byte for the channel, and one or two for the length.
         if left > 257 { left - 3 } else { left.saturating_sub(2) }
+    }
+
+    /// Says which phone this is, to a cell that it called without a
+    /// connection to it: the address it has there.
+    pub fn address(&mut self, address: u16) {
+        let [a, b] = address.to_be_bytes();
+        self.put(&[OWN_ADDRESS, a, b]);
     }
 
     /// Adds a `message` on logical channel `channel`, if there is room.

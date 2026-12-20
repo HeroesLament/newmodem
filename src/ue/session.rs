@@ -18,7 +18,7 @@ use crate::stack::nas::{short, Nas, Sim, State};
 use crate::stack::packet::Packet;
 use crate::stack::pdcp::{Bearer, Keys};
 use crate::stack::rlc;
-use crate::stack::rrc::{self, Command, Settings};
+use crate::stack::rrc::{self, Command, Move, Settings};
 use crate::stack::schema::Tag;
 
 /// Fewest slots between a slot and the first one whose burst it can still
@@ -51,6 +51,26 @@ pub enum Event {
     Packet(Packet),
     /// The cell ended the connection.
     Released,
+    /// The cell sends the phone on to the cell with this identity.
+    Moving(u16),
+    /// The cell it was sent to has heard the phone.
+    Moved {
+        /// How far that cell is from where the radio was tuned, in hertz.
+        offset_hz: i32,
+        /// How much earlier to send there, in steps of 4 samples.
+        advance: u16,
+    },
+}
+
+/// The chain of keys for cells.
+#[derive(Clone)]
+struct Chain {
+    /// The key for this cell.
+    cell: Hash,
+    /// The link that the network gave last, and its number, 0 to 7. The key
+    /// for the first cell stands in for link 0.
+    link: Hash,
+    number: u8,
 }
 
 /// What to send in one slot.
@@ -106,6 +126,11 @@ pub struct Session {
     pub spent: [(u32, [u32; 7]); 3],
     permitted: bool,
     filling: u32,
+    chain: Option<Chain>,
+    /// Number of the encryption in use, 0 for none.
+    cipher: u8,
+    /// An order to move to another cell that has not been carried out yet.
+    moving: Option<Move>,
 }
 
 impl Session {
@@ -155,6 +180,9 @@ impl Session {
             spent: [(0, [0; 7]); 3],
             permitted: false,
             filling: 0,
+            chain: None,
+            cipher: 0,
+            moving: None,
         })
     }
 
@@ -166,6 +194,62 @@ impl Session {
     /// How far the phone is with the network.
     pub fn state(&self) -> State {
         self.nas.state()
+    }
+
+    /// The address that the cell knows the phone by (C-RNTI).
+    pub fn address(&self) -> u16 {
+        self.rnti.0
+    }
+
+    /// An order to move to another cell, once: everything is ready for that
+    /// cell, and waits for [`arrived`](Self::arrived).
+    pub fn moving(&mut self) -> Option<Move> {
+        self.moving.take()
+    }
+
+    /// The phone has called the cell it was sent to, which answered with how
+    /// much earlier to send, as [`Outcome::Connected`](super::Outcome::Connected) has it.
+    pub fn arrived(&mut self, link: &Link<'_>, advance: u16) {
+        self.advance = link.access.advance as i64 + STEP * advance as i64;
+        // Slots are counted anew there.
+        self.said = 0;
+    }
+
+    /// Gets everything ready for another cell (TS 38.331, section 5.3.5.5.2):
+    /// keys, and all links from their start. False if the keys cannot be made.
+    fn leave(&mut self, to: &Move) -> bool {
+        let Some(mut chain) = self.chain.clone() else { return false };
+        // From the link with the number the cell names, or, if that is the
+        // one in use, from the key of this cell (TS 33.501, section 6.9.2.3).
+        let mut from = chain.cell;
+        if let Some(number) = to.hop.filter(|&n| n != chain.number) {
+            while chain.number != number {
+                let Some(next) = self.nas.hop(&chain.link) else { return false };
+                (chain.link, chain.number) = (next, (chain.number + 1) % 8);
+            }
+            from = chain.link;
+        }
+        chain.cell = derive(&from, 0x70, [&to.pci.to_be_bytes(), &to.block.to_be_bytes()[1..]]);
+        let cell = chain.cell;
+        self.chain = Some(chain);
+        let key = |kind: u8| Aes::new(&short(&derive(&cell, 0x69, [&[kind], &[2]])));
+        let encrypted = self.cipher == 2;
+
+        self.rnti = Rnti(to.address);
+        self.control.link.again(false);
+        self.control.bearer.again(Keys { integrity: Some(key(4)), cipher: encrypted.then(|| key(3)) });
+        if let Some(pipe) = &mut self.data {
+            // Packets keep their numbers. What is encrypted with the old key
+            // cannot be sent again as it is.
+            pipe.link.again(!encrypted);
+            pipe.bearer.secure(Keys { integrity: None, cipher: encrypted.then(|| key(5)) });
+        }
+        self.data_keys = encrypted.then_some(cell);
+        // Nothing of what was going on with the old cell counts.
+        self.plans = [Plan::default(); AHEAD];
+        self.sent.iter_mut().for_each(|s| s.process = 255);
+        self.received = [None; 16];
+        true
     }
 
     /// Sends a `packet` to the internet. False if there is no bearer, or too
@@ -371,10 +455,20 @@ impl Session {
                 let own = (cipher == 2).then(|| key(3, 2));
                 self.control.bearer.secure(Keys { integrity: Some(sign), cipher: own });
                 self.data_keys = (cipher == 2).then_some(cell);
+                self.chain = Some(Chain { cell, link: cell, number: 0 });
+                self.cipher = cipher;
                 happened(Event::Secure);
             }
             Command::Enquiry(transaction) => self.tell(&rrc::capabilities(transaction)),
-            Command::Reconfigured(transaction, inner) => {
+            Command::Reconfigured(transaction, inner, moved) => {
+                if let Some(to) = moved {
+                    // The answer is the first thing the new cell hears.
+                    if !self.leave(&to) {
+                        return;
+                    }
+                    self.moving = Some(to);
+                    happened(Event::Moving(to.pci));
+                }
                 self.tell(&rrc::reconfigured(transaction));
                 if let (Some(d), None) = (self.settings.data, &self.data) {
                     if d.channel > 0 && d.bearer > 0 {
@@ -385,8 +479,8 @@ impl Session {
                         happened(Event::Bearer);
                     }
                 }
-                if let Some(inner) = inner {
-                    self.network(&inner, happened);
+                if let Some(inner) = &inner {
+                    self.network(inner, happened);
                 }
             }
             Command::Information(inner) => self.network(&inner, happened),

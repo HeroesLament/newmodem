@@ -99,6 +99,10 @@ pub unsafe fn register(receiver: &mut Receiver, ring: *const Sample, memory: &mu
     let _ = write!(Usb, "transmitter off, {} bytes of stack left\r\nEND\r\n", crate::stack_left());
 }
 
+/// Stays and pings for [`STAY`] slots instead of five pings.
+pub static LONG: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+const STAY: u64 = 14_000;
+
 /// Calls that are made before giving up.
 const TRIES: u32 = 4;
 
@@ -127,12 +131,21 @@ fn once<F: FnMut()>(phone: &mut Phone<'_, Own<'_, F>>, sim: Sim, there: [u8; 4])
     let _ = write!(Usb, "cell {}, network {}, gNB {}\r\n", camped.cell().pci.get(), sib1.plmn, sib1.cell >> 14);
     let identity = (peek(0x6003_507c) as u64) << 32 | clock() & 0xffff_ffff;
     let mut connected = camped.connect(sim, identity)?;
-    let _ = write!(Usb, "CONNECTED\r\n");
-    let back = trial::run(&mut connected, there, 4_000, &mut |time, news| match news {
+    let _ = write!(Usb, "CONNECTED as {:#06x}\r\n", connected.cell_address());
+    let mut tell = |time: u64, news: News| match news {
         News::Back(i, took) => _ = write!(Usb, "  {time} ms: PING {i} CAME BACK after {took} ms\r\n"),
         News::Event(event) => _ = write!(Usb, "  {time} ms: {event:?}\r\n"),
-    })?;
-    let _ = write!(Usb, "{back} of {} pings came back\r\n", trial::PINGS);
+    };
+    let back = if LONG.load(core::sync::atomic::Ordering::Relaxed) {
+        // Long enough to be sent to another cell meanwhile.
+        let (sent, back) = trial::stay(&mut connected, there, STAY, 250, &mut tell)?;
+        let _ = write!(Usb, "{back} of {sent} pings came back, at the end as {:#06x} in cell {}\r\n", connected.cell_address(), connected.cell().pci.get());
+        back
+    } else {
+        let back = trial::run(&mut connected, there, 4_000, &mut tell)?;
+        let _ = write!(Usb, "{back} of {} pings came back\r\n", trial::PINGS);
+        back
+    };
     for (what, (count, spent)) in ["nothing", "a permission", "a block"].iter().zip(connected.spent()) {
         let each = spent.map(|s| s as u64 * 1_000 / 7_680 / count.max(1) as u64);
         let _ = write!(Usb, "{count} slots with {what}, us each (hear, fetch, due, say, of it fill, rest, read): {each:?}\r\n");

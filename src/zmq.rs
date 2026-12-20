@@ -81,12 +81,26 @@ struct Outbox {
 
 type SharedOutbox = Arc<(Mutex<Outbox>, Condvar)>;
 
+/// A second base station on the same channel, for moving from one to the
+/// other.
+struct Other {
+    downlink: TcpStream,
+    outbox: SharedOutbox,
+    inbox: VecDeque<[f32; 2]>,
+}
+
+/// How much weaker the cell further away is: 12 dB.
+const FAR: f32 = 0.25;
+
 /// A radio made of two TCP connections.
 pub struct SimulatedRadio {
     downlink: TcpStream,
     outbox: SharedOutbox,
     /// Samples received from the base station and not used yet.
     inbox: VecDeque<[f32; 2]>,
+    other: Option<Other>,
+    /// From when on the other base station is the near one.
+    moved: Option<SampleTime>,
     now: SampleTime,
     /// Bursts to send, in order of time, the first one perhaps partly sent.
     queue: VecDeque<(SampleTime, Vec<Sample>)>,
@@ -113,10 +127,35 @@ impl SimulatedRadio {
             downlink,
             outbox,
             inbox: VecDeque::new(),
+            other: None,
+            moved: None,
             now: SampleTime::default(),
             queue: VecDeque::new(),
             gain: None,
         })
+    }
+
+    /// Adds a second base station on the same channel, 12 dB weaker than the
+    /// first one until [`move_over`](Self::move_over). It hears the phone
+    /// as the first one does. Both have to be at their first sample.
+    ///
+    /// # Errors
+    /// As [`connect`](Self::connect).
+    pub fn with_other(mut self, base_station: impl ToSocketAddrs, listen: impl ToSocketAddrs) -> Result<Self, Error> {
+        let outbox = SharedOutbox::default();
+        let listener = TcpListener::bind(listen)?;
+        let shared = Arc::clone(&outbox);
+        thread::spawn(move || serve(&listener, &shared));
+        let mut downlink = TcpStream::connect(base_station)?;
+        handshake(&mut downlink, "REQ")?;
+        self.other = Some(Other { downlink, outbox, inbox: VecDeque::new() });
+        Ok(self)
+    }
+
+    /// From `at` on the second base station is the strong one, and the first
+    /// one 12 dB weaker.
+    pub fn move_over(&mut self, at: SampleTime) {
+        self.moved = Some(at);
     }
 
     /// Lets time pass up to `until`, handing each received sample to `keep`
@@ -124,24 +163,37 @@ impl SimulatedRadio {
     fn advance(&mut self, until: SampleTime, mut keep: impl FnMut([f32; 2])) -> Result<(), Error> {
         while self.now < until {
             if self.inbox.is_empty() {
-                self.fetch()?;
+                Self::fetch(&mut self.downlink, &mut self.inbox)?;
             }
-            let count = (until - self.now).min(self.inbox.len() as u64) as usize;
-            self.inbox.drain(..count).for_each(&mut keep);
+            let mut count = (until - self.now).min(self.inbox.len() as u64) as usize;
+            if let Some(other) = &mut self.other {
+                if other.inbox.is_empty() {
+                    Self::fetch(&mut other.downlink, &mut other.inbox)?;
+                }
+                count = count.min(other.inbox.len());
+                let moved = self.moved;
+                for (i, (a, b)) in self.inbox.drain(..count).zip(other.inbox.drain(..count)).enumerate() {
+                    let over = moved.is_some_and(|at| self.now + i as u64 >= at);
+                    let (near, far) = if over { (b, a) } else { (a, b) };
+                    keep([near[0] + FAR * far[0], near[1] + FAR * far[1]]);
+                }
+            } else {
+                self.inbox.drain(..count).for_each(&mut keep);
+            }
             self.send_until(self.now + count as u64);
         }
         Ok(())
     }
 
-    /// Asks the base station for more samples.
-    fn fetch(&mut self) -> Result<(), Error> {
-        write_message(&mut self.downlink, &[0])?;
-        let bytes = read_message(&mut self.downlink)?;
+    /// Asks a base station for more samples.
+    fn fetch(downlink: &mut TcpStream, inbox: &mut VecDeque<[f32; 2]>) -> Result<(), Error> {
+        write_message(downlink, &[0])?;
+        let bytes = read_message(downlink)?;
         if bytes.is_empty() || bytes.len() % 8 != 0 {
             return Err(Error::Protocol("not a whole number of samples"));
         }
         let part = |b: &[u8]| f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
-        self.inbox.extend(bytes.chunks_exact(8).map(|b| [part(b), part(&b[4..])]));
+        inbox.extend(bytes.chunks_exact(8).map(|b| [part(b), part(&b[4..])]));
         Ok(())
     }
 
@@ -149,6 +201,7 @@ impl SimulatedRadio {
     fn send_until(&mut self, until: SampleTime) {
         let (lock, ready) = &*self.outbox;
         let mut outbox = lock.lock().expect("no panics while locked");
+        let before = outbox.samples.len();
         while self.now < until {
             let left = (until - self.now) as usize;
             let count = match self.queue.front() {
@@ -170,6 +223,11 @@ impl SimulatedRadio {
             };
             self.now = self.now + count as u64;
         }
+        if let Some(other) = &self.other {
+            let (lock, ready) = &*other.outbox;
+            lock.lock().expect("no panics while locked").samples.extend(outbox.samples.iter().skip(before));
+            ready.notify_all();
+        }
         ready.notify_all();
     }
 
@@ -188,15 +246,18 @@ impl Drop for SimulatedRadio {
     fn drop(&mut self) {
         // The base station stops for good if it gets fewer samples than it
         // sent, so it gets silence for what it sent too much.
-        self.send_until(self.now + self.inbox.len() as u64);
-        if let Ok(outbox) = self.outbox.0.lock() {
-            let owing = |o: &mut Outbox| !(o.samples.is_empty() && o.asked);
-            let waited = self.outbox.1.wait_timeout_while(outbox, Duration::from_secs(1), owing);
-            if let Ok((mut outbox, _)) = waited {
-                outbox.closed = true;
+        let owed = self.other.as_ref().map_or(0, |o| o.inbox.len()).max(self.inbox.len());
+        self.send_until(self.now + owed as u64);
+        for outbox in [Some(&self.outbox), self.other.as_ref().map(|o| &o.outbox)].into_iter().flatten() {
+            if let Ok(guard) = outbox.0.lock() {
+                let owing = |o: &mut Outbox| !(o.samples.is_empty() && o.asked);
+                let waited = outbox.1.wait_timeout_while(guard, Duration::from_secs(1), owing);
+                if let Ok((mut guard, _)) = waited {
+                    guard.closed = true;
+                }
             }
+            outbox.1.notify_all();
         }
-        self.outbox.1.notify_all();
     }
 }
 

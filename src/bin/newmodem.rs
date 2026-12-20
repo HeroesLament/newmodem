@@ -22,6 +22,7 @@ const USAGE: &str = "usage: newmodem scan BASE_STATION:PORT LISTEN:PORT SSB_OFFS
        newmodem sib1 BASE_STATION:PORT LISTEN:PORT SSB_OFFSET CENTRE_HZ [FILE]
        newmodem connect BASE_STATION:PORT LISTEN:PORT SSB_OFFSET CENTRE_HZ
        newmodem ping BASE_STATION:PORT LISTEN:PORT SSB_OFFSET CENTRE_HZ SIM ADDRESS [STORM DECIBELS]
+       newmodem move BASE_STATION:PORT LISTEN:PORT OTHER:PORT LISTEN:PORT SSB_OFFSET CENTRE_HZ SIM ADDRESS CONTROL:PORT
        newmodem lend BASE_STATION:PORT LISTEN:PORT
        newmodem board SERIAL_PORT SIM ADDRESS [COMMAND...]
   scan    finds the cell whose synchronisation block lies SSB_OFFSET
@@ -36,12 +37,19 @@ const USAGE: &str = "usage: newmodem scan BASE_STATION:PORT LISTEN:PORT SSB_OFFS
           SIM (identity, key and OPc) and pings ADDRESS; STORM is a recording at
           7.68 MS/s of what else is on the air, which is laid over the cell
           with its quiet moments DECIBELS below it
+  move    registers and pings as ping does, with a second base station on the
+          same channel, 12 dB weaker; after a second online it moves next to
+          that one and asks the first one, at CONTROL, to hand it over
   lend    lets a newmodem elsewhere use the simulated radio, over standard
           input and output
   board   shows what the newmodem on a board at SERIAL_PORT says, and connects
           its radio to COMMAND, which runs `lend` in the right place; the board
           registers as SIM and pings ADDRESS. Without COMMAND it
-          does so with its own radio, and transmits";
+          does so with its own radio, and transmits
+          With the command `move CONTROL_1:PORT CONTROL_2:PORT [PROGRAM...]`
+          the board registers by its own radio and stays; two seconds after it
+          is online PROGRAM is run with the number of the other cell, 1 or 2,
+          and the base station of its cell is asked to hand it over to that";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -77,6 +85,19 @@ fn main() -> ExitCode {
             };
             return finish(sib1(station, listen, offset, centre_hz, None, Then::Ping(sim, address.octets()), storm));
         }
+        ["move", station, listen, other, other_listen, offset, centre, card, address, control] => {
+            let (Ok(offset), Ok(centre_hz), Ok(address)) = (offset.parse(), centre.parse(), address.parse::<Ipv4Addr>())
+            else {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            };
+            let Some(sim) = std::fs::read_to_string(card).ok().and_then(|s| read_sim(&s)) else {
+                eprintln!("newmodem: no SIM card in {card}");
+                return ExitCode::from(2);
+            };
+            let carrier = Carrier { centre_hz, ssb_offset: offset };
+            return finish(move_over([station, listen, other, other_listen], carrier, sim, address.octets(), control));
+        }
         ["lend", station, listen] => return finish(lend(station, listen).map(|()| true)),
         ["board", port, card, address, ref command @ ..] => {
             let sim = std::fs::read_to_string(card).ok().and_then(|s| read_sim(&s));
@@ -86,7 +107,12 @@ fn main() -> ExitCode {
             };
             let card = remote::card(&sim, address.octets());
             if command.is_empty() {
-                return finish(on_air(port, &card).map(|()| true).map_err(Error::from));
+                return finish(on_air(port, &card, None).map(|()| true).map_err(Error::from));
+            }
+            if let ["move", first, second, ref hook @ ..] = *command {
+                let hook: Vec<String> = hook.iter().map(|s| s.to_string()).collect();
+                let controls = [first.to_string(), second.to_string()];
+                return finish(on_air(port, &card, Some((controls, hook))).map(|()| true).map_err(Error::from));
             }
             return finish(board(port, &card, command).map(|()| true).map_err(Error::from));
         }
@@ -209,6 +235,126 @@ fn sib1(
     }
 }
 
+/// Registers on the first base station, pings, and has itself handed over to
+/// the second one.
+fn move_over(stations: [&str; 4], carrier: Carrier, sim: Sim, there: [u8; 4], control: &str) -> Result<bool, Error> {
+    use nrwave::stack::nas::State;
+    use nrwave::stack::net;
+    use nrwave::ue::session::Event;
+    /// Slots between pings, from being online to moving, and all in all.
+    const PAUSE: u64 = 100;
+    const BEFORE: u64 = 1_000;
+    const ALL: u64 = 6_000;
+
+    let [station, listen, other, other_listen] = stations;
+    let radio = SimulatedRadio::connect(station, listen)?.with_other(other, other_listen)?;
+    let mut memory = Box::new(Memory::new());
+    let mut phone = Phone::new(radio, &mut memory, carrier);
+    let camped = match phone.camp() {
+        Ok(camped) => camped,
+        Err(e) => return failed(e),
+    };
+    println!("cell {}", camped.cell().pci.get());
+    let identity = SystemTime::now().duration_since(UNIX_EPOCH).map_or(1, |t| t.as_nanos() as u64) >> 4;
+    let mut connected = match camped.connect(sim, identity) {
+        Ok(connected) => connected,
+        Err(e) => return failed(e),
+    };
+    println!("connected, address {:#06x}", connected.cell_address());
+    let (mut here, mut online, mut number, mut moved) = (None, 0, 0u16, false);
+    let mut sent = Vec::new();
+    let mut back = [0u32; 2];
+    for time in 0..ALL {
+        let mut over = false;
+        let slot = connected.slot(&mut |event| match &event {
+            Event::Network(State::Online(address)) => {
+                (here, online) = (Some(*address), time);
+                println!("{time:5} ms  {event:?}");
+            }
+            Event::Packet(p) => {
+                if let Some(i) = net::pong(p) {
+                    let took = sent.get(i as usize).map_or(0, |at| time - at);
+                    println!("{time:5} ms  ping {i} came back after {took} ms");
+                    back[moved as usize] += 1;
+                }
+            }
+            Event::Released => {
+                over = true;
+                println!("{time:5} ms  {event:?}");
+            }
+            _ => println!("{time:5} ms  {event:?}"),
+        });
+        if let Err(e) = slot {
+            return failed(e);
+        }
+        if over {
+            break;
+        }
+        let Some(here) = here else { continue };
+        if !moved && time >= online + BEFORE {
+            moved = true;
+            let address = connected.cell_address();
+            let now = connected.radio().now();
+            connected.radio().move_over(now);
+            let answer = ask(control, &format!(
+                r#"{{"cmd":"trigger_handover","serving_pci":1,"rnti":{address},"target_pci":2,"plmn":"99970","tac":1}}"#
+            ));
+            println!("{time:5} ms  moved; the base station says {answer:?}");
+        }
+        if (time - online) % PAUSE == PAUSE - 1 && connected.send(&net::ping(here, there, number)) {
+            sent.push(time);
+            number += 1;
+        }
+    }
+    println!("{} pings sent; {} came back before the move, {} after, on address {:#06x}", number, back[0], back[1], connected.cell_address());
+    connected.linger(20).map(|()| back[1] > 0).or_else(failed)
+}
+
+/// Sends one command to a base station's remote control, a WebSocket, and
+/// returns its answer.
+fn ask(control: &str, command: &str) -> io::Result<String> {
+    use std::net::TcpStream;
+    let mut stream = TcpStream::connect(control)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(2)))?;
+    write!(
+        stream,
+        "GET / HTTP/1.1\r\nHost: {control}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\
+         Sec-WebSocket-Key: bmV3bW9kZW0gYXNrcyBvbmNl\r\nSec-WebSocket-Version: 13\r\n\r\n"
+    )?;
+    // The answer to the greeting ends with an empty line.
+    let mut seen = Vec::new();
+    while !seen.ends_with(b"\r\n\r\n") {
+        let mut byte = [0];
+        stream.read_exact(&mut byte)?;
+        seen.push(byte[0]);
+    }
+    // One text frame, masked with zeros, which leaves it as it is.
+    let mut frame = vec![0x81];
+    match command.len() {
+        n @ 0..126 => frame.push(0x80 | n as u8),
+        n => {
+            frame.push(0x80 | 126);
+            frame.extend((n as u16).to_be_bytes());
+        }
+    }
+    frame.extend([0; 4]);
+    frame.extend(command.as_bytes());
+    stream.write_all(&frame)?;
+    let mut head = [0; 2];
+    stream.read_exact(&mut head)?;
+    let length = match head[1] & 0x7f {
+        126 => {
+            let mut long = [0; 2];
+            stream.read_exact(&mut long)?;
+            u16::from_be_bytes(long) as usize
+        }
+        n => n as usize,
+    };
+    let mut body = vec![0; length];
+    stream.read_exact(&mut body)?;
+    Ok(String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Tells why the phone did not go on. Only a broken radio is an error.
 fn failed(why: phone::Error<Error>) -> Result<bool, Error> {
     match why {
@@ -326,12 +472,43 @@ fn set_up(port: &str) -> io::Result<()> {
 
 /// Has the board register with its own radio, and shows what it says until it
 /// is done.
-fn on_air(port: &str, card: &[u8]) -> io::Result<()> {
+fn on_air(port: &str, card: &[u8], moving: Option<([String; 2], Vec<String>)>) -> io::Result<()> {
     let mut board = File::options().read(true).write(true).open(port)?;
     set_up(port)?;
-    board.write_all(b"UN")?;
+    board.write_all(if moving.is_some() { b"UM" } else { b"UN" })?;
     let (mut byte, mut line) = ([0], Vec::new());
+    let mut address = None;
+    let mut cell = 1;
+    let mut moving = moving;
     while line != b"END\r" {
+        if byte == *b"\r" {
+            let text = String::from_utf8_lossy(&line).into_owned();
+            if let Some(hex) = text.trim().strip_prefix("CONNECTED as 0x") {
+                address = u16::from_str_radix(hex, 16).ok();
+            }
+            if let Some(number) = text.trim().strip_prefix("cell ").and_then(|t| t.split(',').next()) {
+                cell = number.parse().unwrap_or(1);
+            }
+            // Two seconds online, then to the other cell: first what makes
+            // that one the strong one, then the order.
+            let online = address.filter(|_| text.contains("Online") && moving.is_some());
+            if let (Some(address), Some((controls, hook))) = (online, online.and_then(|_| moving.take())) {
+                // From cell 1 to cell 2, or back.
+                let target = if cell == 1 { 2 } else { 1 };
+                thread::spawn(move || {
+                    thread::sleep(std::time::Duration::from_secs(2));
+                    if let [program, arguments @ ..] = &hook[..] {
+                        let done = Command::new(program).args(arguments).arg(target.to_string()).status();
+                        println!("[{program}: {done:?}]\r");
+                    }
+                    let order = format!(
+                        r#"{{"cmd":"trigger_handover","serving_pci":{cell},"rnti":{address},"target_pci":{target},"plmn":"99970","tac":1}}"#
+                    );
+                    let control = &controls[if cell == 1 { 0 } else { 1 }];
+                    println!("[asked cell {cell} to hand over to cell {target}: {:?}]\r", ask(control, &order));
+                });
+            }
+        }
         board.read_exact(&mut byte)?;
         if byte == [remote::MARK] {
             // It can only want the card.
